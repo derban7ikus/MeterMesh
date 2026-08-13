@@ -176,19 +176,89 @@ def _validated_state_rollout(value: object) -> tuple[Path, Path, str] | None:
     return resolved, sessions_root, relative
 
 
-def _state_rollouts(state_path: Path) -> tuple[dict[Path, str], bool]:
+def subtree_key(sessions_root: Path) -> str:
+    """The opaque namespace of one physical rollout directory.
+
+    These bytes are already stored inside `external:<subtree_key>:<file_key>`
+    source-file keys, and §4 requires them to stay exactly as they are.
+    """
+    return stable_id("codex", "rollout-root", str(sessions_root))
+
+
+def profile_key_for(sessions_root: Path, default_root: Path) -> str:
+    """The accounting scope one rollout directory belongs to (§3).
+
+    `sessions` and `archived_sessions` of one profile share a parent, so both
+    resolve to the same key -- which is what keeps a profile that spans both
+    directories deduplicating as one scope. The configured root is the default
+    profile, and takes the sentinel that the migration baseline and the default
+    globbed `file:` rollouts already carry.
+
+    The derived key is a digest of the profile's directory, in the same shape
+    as the subtree keys that already ship. No path is stored (§4).
+    """
+    home = sessions_root.parent
+    if home == default_root:
+        return CODEX_DEFAULT_PROFILE_KEY
+    return stable_id("codex", "profile", str(home))
+
+
+def state_profile_map(state_path: Path, default_root: Path) -> tuple[dict[str, str], bool]:
+    """Derive subtree -> profile from a `state_5.sqlite` inventory, transiently.
+
+    Returns the mapping and whether the inventory is complete. The mapping is
+    only a candidate: what a subtree is actually accounted to is what the
+    `codex_subtrees` registry says, and only the proven correction of §5 may
+    change that. Attributing occurrences on a partial inventory would be the
+    partial rebinding that §6 rule 4 forbids.
+    """
     if not state_path.is_file():
         return {}, False
+    try:
+        resolved_default = Path(default_root).resolve()
+    except (OSError, RuntimeError):
+        return {}, False
+    rows, readable = _state_rollout_rows(state_path)
+    if not readable:
+        return {}, False
+
+    mapping: dict[str, str] = {}
+    complete = True
+    for row in rows:
+        validated = _validated_state_rollout(row["rollout_path"])
+        if validated is None:
+            complete = False
+            continue
+        resolved, sessions_root, _ = validated
+        if not resolved.is_file():
+            complete = False
+            continue
+        # Both keys are derived from the resolved directory, so two inventory
+        # rows that reach one physical directory by different names -- a
+        # symlinked profile home, say -- agree by construction.
+        mapping[subtree_key(sessions_root)] = profile_key_for(sessions_root, resolved_default)
+    return mapping, complete
+
+
+def _state_rollout_rows(state_path: Path) -> tuple[list, bool]:
     try:
         with open_source_sqlite_readonly(state_path) as conn:
             columns = {row[1] for row in conn.execute("pragma table_info(threads)")}
             if "rollout_path" not in columns:
-                return {}, False
+                return [], False
             model_sql = "model" if "model" in columns else "null"
-            rows = conn.execute(
+            return conn.execute(
                 f"select rollout_path, {model_sql} model from threads where rollout_path != ''"
-            ).fetchall()
+            ).fetchall(), True
     except Exception:
+        return [], False
+
+
+def _state_rollouts(state_path: Path) -> tuple[dict[Path, str], bool]:
+    if not state_path.is_file():
+        return {}, False
+    rows, readable = _state_rollout_rows(state_path)
+    if not readable:
         return {}, False
 
     rollouts: dict[Path, str] = {}
@@ -246,7 +316,7 @@ def import_codex_source(
             state_inventory_complete = False
             continue
         resolved, sessions_root, relative = validated
-        root_key = stable_id("codex", "rollout-root", str(sessions_root))
+        root_key = subtree_key(sessions_root)
         file_key = stable_id("codex", "source-file", relative)
         external_key = f"external:{root_key}:{file_key}"
         if not resolved.is_file():

@@ -1196,6 +1196,25 @@ class Unibase:
                 ),
             )
 
+    def codex_subtree_bindings(self, host_key: str = LOCAL_HOST_KEY) -> dict[str, dict]:
+        """What each known subtree is accounted to, keyed by `subtree_key`.
+
+        This registry, not the live `state_5.sqlite` inventory, decides which
+        profile a rollout is imported under. Only the proven correction of §5
+        may change it, which is what stops an ordinary refresh from splitting a
+        profile halfway (§6 rule 4).
+        """
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                "select * from codex_subtrees where host_key = ?", (host_key,)
+            ).fetchall()
+        return {str(row["subtree_key"]): dict(row) for row in rows}
+
+    def binding_revision(self) -> int:
+        """The monotonic epoch of proven bindings (§6 rule 3, §10)."""
+        with self.connect(readonly=True) as conn:
+            return int(conn.execute("select binding_revision from app_settings where id = 1").fetchone()[0])
+
     def sources(self, provider: str | None = None) -> list[dict]:
         with self.connect(readonly=True) as conn:
             sql = "select * from sources"
