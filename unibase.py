@@ -433,6 +433,294 @@ on operations((1)) where state in ('queued', 'running');
 """
 
 
+# --- schema 11 -> 12 ---------------------------------------------------------
+#
+# Widening identity is a table rebuild, not a column add: a `unique(...)` table
+# constraint builds an implicit index that SQLite cannot drop. Each identity
+# table is therefore recreated with its schema 12 definition, refilled with
+# explicit surrogate IDs so every existing ID is preserved exactly, then
+# renamed into place. `event_occurrences` and `source_files` gain nothing; they
+# inherit host and profile through their parents (§4).
+#
+# The bodies below must stay identical to the ones in MIGRATION_1, so that a
+# migrated database and a freshly created one have the same layout.
+# `test_migration_11_to_12.py` asserts exactly that.
+
+_MIGRATION_12_TABLES = (
+    (
+        "sources",
+        """
+create table sources_new (
+    source_id text primary key,
+    host_key text not null,
+    provider text not null check (provider in ('codex', 'claude', 'opencode')),
+    kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
+    root_path text not null,
+    relative_name text not null,
+    label text not null,
+    enabled integer not null,
+    priority integer not null,
+    snapshot_id text,
+    snapshot_date text,
+    discovery_status text not null default 'not_indexed',
+    stale integer not null default 0,
+    last_successful_generation integer,
+    file_count integer not null default 0,
+    event_count integer not null default 0,
+    last_successful_scan text,
+    error text,
+    inventory_signature text,
+    stable_inventory_count integer not null default 0,
+    created_at text not null,
+    updated_at text not null,
+    unique(host_key, provider, kind, relative_name)
+)
+        """,
+        """
+insert into sources_new(
+    source_id, host_key, provider, kind, root_path, relative_name, label, enabled, priority,
+    snapshot_id, snapshot_date, discovery_status, stale, last_successful_generation, file_count,
+    event_count, last_successful_scan, error, inventory_signature, stable_inventory_count,
+    created_at, updated_at
+)
+select source_id, :host, provider, kind, root_path, relative_name, label, enabled, priority,
+       snapshot_id, snapshot_date, discovery_status, stale, last_successful_generation, file_count,
+       event_count, last_successful_scan, error, inventory_signature, stable_inventory_count,
+       created_at, updated_at
+from sources
+        """,
+        (),
+    ),
+    (
+        "logical_streams",
+        """
+create table logical_streams_new (
+    stream_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
+    provider text not null,
+    stream_key text not null,
+    model text,
+    native_provider_id text,
+    conflict_state text not null default 'clean',
+    unique(host_key, profile_key, provider, stream_key)
+)
+        """,
+        """
+insert into logical_streams_new(
+    stream_id, host_key, profile_key, provider, stream_key, model, native_provider_id, conflict_state
+)
+select stream_id, :host, {profile}, provider, stream_key, model, native_provider_id, conflict_state
+from logical_streams
+        """,
+        (),
+    ),
+    (
+        "event_variants",
+        """
+create table event_variants_new (
+    event_variant_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
+    provider text not null,
+    event_key text not null,
+    stream_key text not null,
+    timestamp_utc text not null,
+    occurred_at integer not null,
+    model text not null,
+    native_provider_id text,
+    semantics text not null,
+    classification text not null,
+    input_tokens integer not null default 0,
+    cache_read_tokens integer not null default 0,
+    cache_write_tokens integer not null default 0,
+    output_tokens integer not null default 0,
+    reasoning_tokens integer not null default 0,
+    cost_usd real,
+    cost_kind text not null default 'unavailable',
+    failed integer not null default 0,
+    payload_hash text not null,
+    created_at text not null,
+    unique(host_key, profile_key, provider, event_key, payload_hash)
+)
+        """,
+        """
+insert into event_variants_new(
+    event_variant_id, host_key, profile_key, provider, event_key, stream_key, timestamp_utc,
+    occurred_at, model, native_provider_id, semantics, classification, input_tokens,
+    cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind,
+    failed, payload_hash, created_at
+)
+select event_variant_id, :host, {profile}, provider, event_key, stream_key, timestamp_utc,
+       occurred_at, model, native_provider_id, semantics, classification, input_tokens,
+       cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind,
+       failed, payload_hash, created_at
+from event_variants
+        """,
+        (),
+    ),
+    (
+        "canonical_events",
+        """
+create table canonical_events_new (
+    canonical_event_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
+    provider text not null,
+    event_key text not null,
+    conflict_state text not null default 'clean',
+    selected_variant_id integer references event_variants(event_variant_id),
+    unique(host_key, profile_key, provider, event_key)
+)
+        """,
+        """
+insert into canonical_events_new(
+    canonical_event_id, host_key, profile_key, provider, event_key, conflict_state, selected_variant_id
+)
+select canonical_event_id, :host, {profile}, provider, event_key, conflict_state, selected_variant_id
+from canonical_events
+        """,
+        (
+            "create index canonical_events_conflicts_provider"
+            " on canonical_events(provider) where conflict_state = 'conflict'",
+        ),
+    ),
+    (
+        "active_events",
+        """
+create table active_events_new (
+    canonical_event_id integer primary key references canonical_events(canonical_event_id) on delete cascade,
+    event_variant_id integer not null references event_variants(event_variant_id),
+    generation integer not null,
+    host_key text not null,
+    profile_key text not null,
+    provider text not null,
+    event_key text not null,
+    stream_key text not null,
+    timestamp_utc text not null,
+    occurred_at integer not null,
+    model text not null,
+    native_provider_id text,
+    semantics text not null,
+    classification text not null,
+    input_tokens integer not null,
+    cache_read_tokens integer not null,
+    cache_write_tokens integer not null,
+    output_tokens integer not null,
+    reasoning_tokens integer not null,
+    cost_usd real,
+    cost_kind text not null,
+    failed integer not null default 0
+)
+        """,
+        """
+insert into active_events_new(
+    canonical_event_id, event_variant_id, generation, host_key, profile_key, provider, event_key,
+    stream_key, timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
+    input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd,
+    cost_kind, failed
+)
+select canonical_event_id, event_variant_id, generation, :host, {profile}, provider, event_key,
+       stream_key, timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
+       input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd,
+       cost_kind, failed
+from active_events
+        """,
+        (
+            "create index active_events_provider_time"
+            " on active_events(provider, occurred_at desc, canonical_event_id desc)",
+            "create index active_events_provider_model_time on active_events(provider, model, occurred_at)",
+            "create index active_events_stream on active_events(provider, stream_key)",
+            "create index active_events_time on active_events(occurred_at desc, canonical_event_id desc)",
+        ),
+    ),
+)
+
+_MIGRATION_12_CODEX_SUBTREES = """
+create table codex_subtrees (
+    host_key text not null,
+    subtree_key text not null,
+    profile_key text not null,
+    binding_status text not null check (binding_status in ('fallback_unresolved', 'proven')),
+    binding_revision integer not null default 0,
+    first_seen_at text not null,
+    primary key(host_key, subtree_key)
+)
+"""
+
+# Every pre-existing `external:<subtree_key>:<file_key>` source-file key names a
+# subtree that already exists. The baseline binds all of them to the default
+# profile as an unresolved fallback, which is what keeps the schema 11
+# projection exactly unchanged (§6 rule 1). `external:` is nine characters, so
+# the subtree key starts at position ten and ends at the next colon.
+_MIGRATION_12_SEED_SUBTREES = """
+insert or ignore into codex_subtrees(
+    host_key, subtree_key, profile_key, binding_status, binding_revision, first_seen_at
+)
+select distinct :host,
+       substr(sf.relative_path, 10, instr(substr(sf.relative_path, 10), ':') - 1),
+       :profile, :status, 0, :now
+from source_files sf
+join sources s on s.source_id = sf.source_id
+where s.provider = 'codex' and sf.relative_path like 'external:%'
+"""
+
+
+def default_profile_case(column: str = "provider") -> str:
+    """SQL that maps a provider column to its default profile sentinel."""
+    branches = " ".join(
+        f"when '{provider}' then '{profile_key}'"
+        for provider, profile_key in DEFAULT_PROFILE_KEYS.items()
+    )
+    return f"case {column} {branches} else {column} || ':default' end"
+
+
+def _migrate_11_to_12(conn: sqlite3.Connection) -> None:
+    """Write the schema 12 baseline. It must move no number (§6 rule 1).
+
+    Every pre-existing row takes the local host and its provider's default
+    profile sentinel, so the schema 11 projection stays exactly as it was. The
+    proven split and merge of §5 is a later correction, not part of this step.
+    """
+    profile = default_profile_case()
+    parameters = {"host": LOCAL_HOST_KEY}
+    # `pragma foreign_keys` is a no-op inside a transaction, and connections
+    # open with it on, so it has to be turned off before the rebuild begins.
+    conn.execute("pragma foreign_keys = off")
+    try:
+        conn.execute("begin immediate")
+        for table, create_sql, copy_sql, indexes in _MIGRATION_12_TABLES:
+            conn.execute(create_sql.strip())
+            conn.execute(copy_sql.strip().format(profile=profile), parameters)
+            conn.execute(f"drop table {table}")
+            conn.execute(f"alter table {table}_new rename to {table}")
+            for index_sql in indexes:
+                conn.execute(index_sql)
+        columns = {row[1] for row in conn.execute("pragma table_info(app_settings)")}
+        if "binding_revision" not in columns:
+            conn.execute("alter table app_settings add column binding_revision integer not null default 0")
+        conn.execute(_MIGRATION_12_CODEX_SUBTREES.strip())
+        conn.execute(
+            _MIGRATION_12_SEED_SUBTREES.strip(),
+            {
+                "host": LOCAL_HOST_KEY,
+                "profile": CODEX_DEFAULT_PROFILE_KEY,
+                "status": BINDING_FALLBACK_UNRESOLVED,
+                "now": utc_now(),
+            },
+        )
+        violations = conn.execute("pragma foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(f"Schema 12 migration left {len(violations)} foreign key violations")
+        conn.execute("pragma user_version = 12")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("pragma foreign_keys = on")
+
+
 class OperationLocks:
     def __init__(self) -> None:
         self._guard = threading.Lock()
@@ -691,6 +979,9 @@ class Unibase:
                     conn.execute("update known_models set color_slot = null")
                     conn.execute("pragma user_version = 11")
                     conn.commit()
+                    version = 11
+                if version == 11:
+                    _migrate_11_to_12(conn)
 
     def settings(self) -> dict:
         with self.connect(readonly=True) as conn:

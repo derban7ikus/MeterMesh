@@ -1,10 +1,15 @@
-"""Schema 11 fixture and accounting harness for the multi-host work.
+"""Provider fixture and accounting harness for the multi-host work.
 
 `docs/multihost-handoff.md` §12 lists what the pre-migration fixture must
 contain. §5 lists what the schema 11 -> 12 migration must keep exactly equal.
-This module builds that fixture from real provider files and imports it with the
-shipped schema 11 code, so the migration is exercised against bytes the shipped
-importer writes, not against a hand-written database.
+This module builds that fixture from real provider files and imports it with
+the product code, not by hand-writing a database.
+
+It is loaded on both sides of the migration: `tests/schema11.py` runs this same
+file against the schema 11 modules to build the `before` state, and the tests
+run it against the working tree. Everything here must therefore keep working at
+both schema versions -- `snapshot()` above all, which is the comparison itself
+and may never mention a column that schema 11 does not have.
 
 The fixture reproduces the pre-existing local defect of §2 on purpose: the
 default Codex profile and the additional Codex-Work profile share one
@@ -121,6 +126,11 @@ class Fixture:
 
     def database(self) -> unibase.Unibase:
         return unibase.Unibase(self.unibase_path, migrate=False)
+
+
+def fixture_from_paths(values: dict) -> Fixture:
+    """Rebuild a `Fixture` from the plain paths a subprocess reported."""
+    return Fixture(**{name: Path(value) for name, value in values.items()})
 
 
 def build_codex_profiles(root: Path) -> Fixture:
@@ -261,8 +271,8 @@ def _build_opencode_db(path: Path) -> None:
         conn.close()
 
 
-def build_schema_11_fixture(root: Path) -> Fixture:
-    """Build the provider files and import them with the shipped schema 11 code."""
+def build_fixture(root: Path) -> Fixture:
+    """Build the provider files and import them with the loaded product code."""
     fixture = build_codex_profiles(root)
     database = unibase.Unibase(fixture.unibase_path)
     with database.connect(readonly=True) as conn:
@@ -406,6 +416,15 @@ def snapshot(unibase_path: Path) -> dict:
             "usage": {provider: _usage_snapshot(unibase_path, provider) for provider in PROVIDERS},
             "requests": {provider: _requests_snapshot(unibase_path, provider) for provider in PROVIDERS},
         }
+
+
+def json_normalized(value):
+    """Round-trip through JSON, so a tuple and the list it became compare equal.
+
+    A snapshot taken in another process arrives as JSON. Both sides have to be
+    normalized the same way before `differences()` can mean anything.
+    """
+    return json.loads(json.dumps(value))
 
 
 def differences(before: dict, after: dict, _path: str = "") -> list[str]:

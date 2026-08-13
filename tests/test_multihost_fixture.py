@@ -11,15 +11,22 @@ import unittest
 from pathlib import Path
 
 import multihost_fixture as fixture_module
+import schema11
 import unibase
 
 
 class MultihostFixtureTests(unittest.TestCase):
+    """What schema 11 does now. The fixture is built by the schema 11 code."""
+
     @classmethod
     def setUpClass(cls):
         cls.temp_dir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temp_dir.cleanup)
-        cls.fixture = fixture_module.build_schema_11_fixture(Path(cls.temp_dir.name))
+        try:
+            paths, _ = schema11.build_schema_11_fixture(Path(cls.temp_dir.name))
+        except schema11.PinnedCodeUnavailable as exc:  # pragma: no cover - environment
+            raise unittest.SkipTest(f"Schema 11 code is unavailable: {exc}") from exc
+        cls.fixture = fixture_module.fixture_from_paths(paths)
 
     def query(self, sql, params=()):
         with self.fixture.database().connect(readonly=True) as conn:
@@ -41,10 +48,7 @@ class MultihostFixtureTests(unittest.TestCase):
         )
 
     def test_fixture_is_built_at_schema_11(self):
-        self.assertEqual(
-            self.query("pragma user_version")[0][0], unibase.SCHEMA_VERSION
-        )
-        self.assertEqual(unibase.SCHEMA_VERSION, 11)
+        self.assertEqual(self.query("pragma user_version")[0][0], 11)
 
     def test_both_codex_profiles_and_both_subtrees_are_indexed(self):
         paths = [path for _, path in self.query(
@@ -140,10 +144,12 @@ class MultihostFixtureTests(unittest.TestCase):
 
 
 class InvariantHarnessTests(unittest.TestCase):
+    """The harness itself, on a fixture the working tree built."""
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
-        self.fixture = fixture_module.build_schema_11_fixture(Path(self.temp_dir.name))
+        self.fixture = fixture_module.build_fixture(Path(self.temp_dir.name))
 
     def test_snapshot_is_reproducible(self):
         first = fixture_module.snapshot(self.fixture.unibase_path)

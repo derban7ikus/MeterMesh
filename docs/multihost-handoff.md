@@ -343,6 +343,8 @@ Add `host_key` and `profile_key` (both `not null`) to `logical_streams`, `event_
 The §6 rule 1 baseline and nothing else: every pre-existing Codex row takes the default-profile sentinel with `binding_status = fallback_unresolved`; Claude and OpenCode rows take their sentinels. Surrogate IDs are preserved exactly. No provider file is reparsed.
 *Trap:* connections open with `pragma foreign_keys = on` (`unibase.py:168`), and that pragma is a no-op inside a transaction. The rebuild needs `foreign_keys = off` → `begin` → rebuild → `pragma foreign_key_check` → `commit` → `foreign_keys = on`.
 *Gate:* §12 test 1. `differences(before, after)` from §16 must return `[]`. This is the safest first commit in the whole project: it must move no number.
+*Decided while writing `A2`:* `active_events` is rebuilt like the other four, not altered. `alter table ... add column` needs a `not null` default, and the only honest default would be one provider's sentinel written onto every provider's rows. Rebuilding costs four index recreations and makes a migrated database byte-identical in layout to a fresh one, which `test_migration_11_to_12.py` asserts.
+*Also decided:* the `before` state is built by the schema 11 code itself, extracted from the base commit with `git show` and run in a subprocess (`tests/schema11.py`). Once `SCHEMA_VERSION` is 12 the working tree can no longer write schema 11, and a hand-written schema 11 database would only prove that the migration matches our idea of schema 11.
 
 **`A3` — writer path carries the profile**
 Widen the dirty-key tuple and every write that keys on `(provider, event_key)`: `add_event`, `add_events`, `replace_source_file_events`, winner selection inputs, conflict detection. All three parsers pass a `profile_key` (`codex_usage.py:263`, `claude_usage.py:237`, `opencode_usage.py:278`).
@@ -417,13 +419,19 @@ In Stage B, `B2` is independent of everything and can be done at any time. `B4` 
 
 `tests/multihost_fixture.py`
 
-- `build_schema_11_fixture(root)` writes real provider files and imports them with the shipped schema 11 code, so the migration is measured against bytes the shipped importer writes. It returns a `Fixture` with every path. `state_5.sqlite` holds host-absolute paths, so it is generated at test time and nothing binary is committed.
+- `build_fixture(root)` writes real provider files and imports them with the loaded product code. It returns a `Fixture` with every path. `state_5.sqlite` holds host-absolute paths, so it is generated at test time and nothing binary is committed. The module is loaded on both sides of the migration, so nothing in it — `snapshot()` above all — may mention a column that schema 11 does not have.
 - Fixture content covers the §12 matrix: default Codex profile and Codex-Work; `sessions` and `archived_sessions` under one profile; the same relative rollout path in both profiles; the same session ID in both profiles; one intentional cross-profile token/rate-limit collision (`COLLISION_USAGE`); same-profile duplicate telemetry; a default `add_stat` legacy backup for live/backup duplication; plus Claude (with a repeated event UUID) and OpenCode.
 - `snapshot(unibase_path)` captures the §5 preservation contract — identity counts, stored source-file key bytes, canonical event keys, logical streams, occurrences per canonical event, sessions per provider, the full usage payload for all four provider scopes, and the Requests payload with its snapshot token (which encodes surrogate-ID sums, so an ID that moves is detected).
 - `differences(before, after)` returns dotted paths, so a failure names the field that moved.
 - `pinned_pricing()` pins pricing to the fallback table, so cost is deterministic and no test makes a network call.
 
+`tests/schema11.py`
+
+- `build_schema_11_fixture(root)` extracts the five product modules at base commit `37718f2` with `git show`, copies `multihost_fixture.py` in beside them, and runs the build in a subprocess whose `sys.path` starts at that directory. It returns the fixture paths and the `before` snapshot, both measured by the schema 11 code. Tests skip with `PinnedCodeUnavailable` when git cannot reach the base commit.
+
 `tests/test_multihost_fixture.py` — 11 tests. Some assert the §2 **defect** on purpose and say so in a comment; those are the assertions Stage A inverts.
+
+`tests/test_migration_11_to_12.py` — the `A2` gate: no number moves, every surrogate ID survives, every row takes the local host and its default profile, every existing subtree registers as `fallback_unresolved`, the registry stores no path, and the migrated layout equals a fresh schema 12 layout. One test deletes every provider file before migrating, which is how §12's "no provider file is reparsed" is proven rather than asserted.
 
 Measured schema 11 behaviour of the fixture (the pre-migration baseline):
 
