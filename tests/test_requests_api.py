@@ -31,6 +31,7 @@ class RequestsApiTests(unittest.TestCase):
         parsed = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         self.db.add_event(f"{provider}-live", None, {
             "provider": provider,
+            "profile_key": unibase.DEFAULT_PROFILE_KEYS[provider],
             "event_key": f"private-event-{index}",
             "stream_key": f"private-session-{index % 3}",
             "timestamp_utc": timestamp,

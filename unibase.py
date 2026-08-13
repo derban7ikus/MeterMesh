@@ -637,7 +637,7 @@ from active_events
 )
 
 _MIGRATION_12_CODEX_SUBTREES = """
-create table codex_subtrees (
+create table if not exists codex_subtrees (
     host_key text not null,
     subtree_key text not null,
     profile_key text not null,
@@ -751,6 +751,29 @@ class DiscoveredSource:
     snapshot_date: str | None
     status: str
     inventory_signature: str | None = None
+    host_key: str = LOCAL_HOST_KEY
+
+
+# The identity columns, in the order `event_identity()` reports them. Written
+# out once so no query can key on part of the tuple by accident.
+EVENT_IDENTITY_COLUMNS = ("host_key", "profile_key", "provider", "event_key")
+_EVENT_IDENTITY_MATCH = " and ".join(f"{column} = ?" for column in EVENT_IDENTITY_COLUMNS)
+
+
+def event_identity(event: dict) -> tuple[str, str, str, str]:
+    """The identity every event write and every dirty key is keyed on (§4).
+
+    `profile_key` is required. A Codex event that quietly took the default
+    profile because a caller forgot to name one would merge two profiles again,
+    which is the defect this schema exists to remove. `host_key` defaults to the
+    local host until the host registry of Stage B gives it other values.
+    """
+    return (
+        str(event.get("host_key") or LOCAL_HOST_KEY),
+        str(event["profile_key"]),
+        str(event["provider"]),
+        str(event["event_key"]),
+    )
 
 
 class Unibase:
@@ -1107,11 +1130,14 @@ class Unibase:
                 """
                 select source_id, root_path, discovery_status, inventory_signature, stable_inventory_count, enabled
                 from sources
-                where source_id = ? or (provider = ? and kind = ? and relative_name = ?)
+                where source_id = ? or (host_key = ? and provider = ? and kind = ? and relative_name = ?)
                 order by source_id = ? desc
                 limit 1
                 """,
-                (source.source_id, source.provider, source.kind, source.relative_name, source.source_id),
+                (
+                    source.source_id, source.host_key, source.provider, source.kind,
+                    source.relative_name, source.source_id,
+                ),
             ).fetchone()
             effective_source_id = previous["source_id"] if previous else source.source_id
             stable_count = 0
@@ -1134,10 +1160,10 @@ class Unibase:
             conn.execute(
                 """
                 insert into sources(
-                    source_id, provider, kind, root_path, relative_name, label, enabled, priority,
+                    source_id, host_key, provider, kind, root_path, relative_name, label, enabled, priority,
                     snapshot_id, snapshot_date, discovery_status, inventory_signature,
                     stable_inventory_count, created_at, updated_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict(source_id) do update set
                     root_path = excluded.root_path,
                     relative_name = excluded.relative_name,
@@ -1152,6 +1178,7 @@ class Unibase:
                 """,
                 (
                     effective_source_id,
+                    source.host_key,
                     source.provider,
                     source.kind,
                     str(source.root_path),
@@ -1272,39 +1299,43 @@ class Unibase:
         with self.connect() as conn:
             conn.execute("delete from event_occurrences where source_file_id = ?", (source_file_id,))
 
-    def clear_source_event_occurrences(self, source_id: str, provider: str, event_key: str) -> None:
+    def clear_source_event_occurrences(
+        self, source_id: str, identity: tuple[str, str, str, str]
+    ) -> None:
         with self.connect() as conn:
             conn.execute(
-                """
+                f"""
                 delete from event_occurrences
                 where source_id = ? and event_variant_id in (
-                    select event_variant_id from event_variants where provider = ? and event_key = ?
+                    select event_variant_id from event_variants where {_EVENT_IDENTITY_MATCH}
                 )
                 """,
-                (source_id, provider, event_key),
+                (source_id, *identity),
             )
 
-    def reconcile_source_event_keys(self, source_id: str, provider: str, active_event_keys: set[str]) -> None:
+    def reconcile_source_event_keys(
+        self, source_id: str, host_key: str, profile_key: str, provider: str, active_event_keys: set[str]
+    ) -> None:
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 select distinct ev.event_key
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
-                where eo.source_id = ? and ev.provider = ?
+                where eo.source_id = ? and ev.host_key = ? and ev.profile_key = ? and ev.provider = ?
                 """,
-                (source_id, provider),
+                (source_id, host_key, profile_key, provider),
             ).fetchall()
             for row in rows:
                 if row["event_key"] not in active_event_keys:
                     conn.execute(
-                        """
+                        f"""
                         delete from event_occurrences
                         where source_id = ? and event_variant_id in (
-                            select event_variant_id from event_variants where provider = ? and event_key = ?
+                            select event_variant_id from event_variants where {_EVENT_IDENTITY_MATCH}
                         )
                         """,
-                        (source_id, provider, row["event_key"]),
+                        (source_id, host_key, profile_key, provider, row["event_key"]),
                     )
 
     def add_event(self, source_id: str, source_file_id: int | None, event: dict, scan_generation: int) -> int:
@@ -1319,8 +1350,7 @@ class Unibase:
         event: dict,
         scan_generation: int,
     ) -> int:
-        provider = str(event["provider"])
-        event_key = str(event["event_key"])
+        host_key, profile_key, provider, event_key = event_identity(event)
         payload = {
             key: event.get(key)
             for key in (
@@ -1353,14 +1383,16 @@ class Unibase:
         conn.execute(
                 """
                 insert into event_variants(
-                    provider, event_key, stream_key, timestamp_utc, occurred_at, model,
+                    host_key, profile_key, provider, event_key, stream_key, timestamp_utc, occurred_at, model,
                     native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind,
                     payload_hash, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                on conflict(provider, event_key, payload_hash) do nothing
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                on conflict(host_key, profile_key, provider, event_key, payload_hash) do nothing
                 """,
                 (
+                    host_key,
+                    profile_key,
                     provider,
                     event_key,
                     payload["stream_key"],
@@ -1383,8 +1415,9 @@ class Unibase:
         )
         variant_id = int(
             conn.execute(
-                    "select event_variant_id from event_variants where provider = ? and event_key = ? and payload_hash = ?",
-                    (provider, event_key, payload_hash),
+                    f"select event_variant_id from event_variants"
+                    f" where {_EVENT_IDENTITY_MATCH} and payload_hash = ?",
+                    (host_key, profile_key, provider, event_key, payload_hash),
             ).fetchone()[0]
         )
         conn.execute(
@@ -1397,8 +1430,9 @@ class Unibase:
             (variant_id, source_id, source_file_id, scan_generation),
         )
         conn.execute(
-            "insert into canonical_events(provider, event_key) values (?, ?) on conflict(provider, event_key) do nothing",
-            (provider, event_key),
+            "insert into canonical_events(host_key, profile_key, provider, event_key) values (?, ?, ?, ?)"
+            " on conflict(host_key, profile_key, provider, event_key) do nothing",
+            (host_key, profile_key, provider, event_key),
         )
         return variant_id
 
@@ -1408,13 +1442,13 @@ class Unibase:
         source_file_id: int | None,
         events: Iterable[dict],
         scan_generation: int,
-    ) -> set[tuple[str, str]]:
+    ) -> set[tuple[str, str, str, str]]:
         event_list = list(events)
         with self.connect() as conn:
             conn.execute("begin immediate")
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        return {(str(event["provider"]), str(event["event_key"])) for event in event_list}
+        return {event_identity(event) for event in event_list}
 
     def replace_source_file_events(
         self,
@@ -1422,13 +1456,13 @@ class Unibase:
         source_file_id: int,
         events: Iterable[dict],
         scan_generation: int,
-    ) -> set[tuple[str, str]]:
+    ) -> set[tuple[str, str, str, str]]:
         event_list = list(events)
         with self.connect() as conn:
             conn.execute("begin immediate")
             previous = conn.execute(
                 """
-                select distinct ev.provider, ev.event_key
+                select distinct ev.host_key, ev.profile_key, ev.provider, ev.event_key
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
                 where eo.source_id = ? and eo.source_file_id = ?
@@ -1438,19 +1472,21 @@ class Unibase:
             conn.execute("delete from event_occurrences where source_id = ? and source_file_id = ?", (source_id, source_file_id))
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        dirty = {(str(row["provider"]), str(row["event_key"])) for row in previous}
-        dirty.update((str(event["provider"]), str(event["event_key"])) for event in event_list)
+        dirty = {tuple(str(value) for value in row) for row in previous}
+        dirty.update(event_identity(event) for event in event_list)
         return dirty
 
     def replace_source_event_updates(
         self,
         source_id: str,
         source_file_id: int,
+        host_key: str,
+        profile_key: str,
         provider: str,
         events: Iterable[dict],
         active_event_keys: set[str],
         scan_generation: int,
-    ) -> set[tuple[str, str]]:
+    ) -> set[tuple[str, str, str, str]]:
         event_list = list(events)
         updated_keys = {str(event["event_key"]) for event in event_list}
         with self.connect() as conn:
@@ -1460,24 +1496,27 @@ class Unibase:
                 select distinct ev.event_key
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
-                where eo.source_id = ? and ev.provider = ?
+                where eo.source_id = ? and ev.host_key = ? and ev.profile_key = ? and ev.provider = ?
                 """,
-                (source_id, provider),
+                (source_id, host_key, profile_key, provider),
             ).fetchall()
             keys_to_remove = updated_keys | {row["event_key"] for row in existing if row["event_key"] not in active_event_keys}
             for event_key in keys_to_remove:
                 conn.execute(
-                    """
+                    f"""
                     delete from event_occurrences
                     where source_id = ? and event_variant_id in (
-                        select event_variant_id from event_variants where provider = ? and event_key = ?
+                        select event_variant_id from event_variants where {_EVENT_IDENTITY_MATCH}
                     )
                     """,
-                    (source_id, provider, event_key),
+                    (source_id, host_key, profile_key, provider, event_key),
                 )
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        return {(provider, str(event_key)) for event_key in keys_to_remove | updated_keys}
+        return {
+            (host_key, profile_key, provider, str(event_key))
+            for event_key in keys_to_remove | updated_keys
+        }
 
     def register_content_blob(self, sha256: str, size: int, provider: str, parser_version: int) -> tuple[int, bool]:
         with self.connect() as conn:
@@ -1500,7 +1539,7 @@ class Unibase:
         seen_paths: Iterable[str],
         *,
         rebuild_active: bool = True,
-        dirty_event_keys: Iterable[tuple[str, str]] = (),
+        dirty_event_keys: Iterable[tuple[str, str, str, str]] = (),
         complete: bool = True,
     ) -> bool:
         seen = set(seen_paths)
@@ -1512,10 +1551,10 @@ class Unibase:
                 if row["relative_path"] not in seen:
                     removed = True
                     dirty.update(
-                        (str(event["provider"]), str(event["event_key"]))
+                        tuple(str(value) for value in event)
                         for event in conn.execute(
                             """
-                            select distinct ev.provider, ev.event_key
+                            select distinct ev.host_key, ev.profile_key, ev.provider, ev.event_key
                             from event_occurrences eo
                             join event_variants ev on ev.event_variant_id = eo.event_variant_id
                             where eo.source_id = ? and eo.source_file_id = ?
@@ -1548,10 +1587,13 @@ class Unibase:
                 (sanitize_error(error), utc_now(), source_id),
             )
 
-    def rebuild_active_events(self, event_keys: Iterable[tuple[str, str]] | None = None) -> int:
+    def rebuild_active_events(self, event_keys: Iterable[tuple[str, str, str, str]] | None = None) -> int:
         dirty = None if event_keys is None else set(event_keys)
         if dirty == set():
             return int(self.settings()["generation"])
+        identity_columns = ", ".join(EVENT_IDENTITY_COLUMNS)
+        dirty_join = " and ".join(f"dirty.{column} = ev.{column}" for column in EVENT_IDENTITY_COLUMNS)
+        winner_join = " and ".join(f"canonical.{column} = winner.{column}" for column in EVENT_IDENTITY_COLUMNS)
         with OPERATION_LOCKS.acquire("active-events"):
             with self.connect() as conn:
                 conn.execute("begin immediate")
@@ -1559,10 +1601,13 @@ class Unibase:
                 conn.execute("drop table if exists temp.dirty_event_keys")
                 if dirty is not None:
                     conn.execute(
-                        "create temp table dirty_event_keys(provider text not null, event_key text not null, primary key(provider, event_key))"
+                        "create temp table dirty_event_keys("
+                        + ", ".join(f"{column} text not null" for column in EVENT_IDENTITY_COLUMNS)
+                        + f", primary key({identity_columns}))"
                     )
                     conn.executemany(
-                        "insert into dirty_event_keys(provider, event_key) values (?, ?)",
+                        f"insert into dirty_event_keys({identity_columns})"
+                        f" values ({', '.join('?' * len(EVENT_IDENTITY_COLUMNS))})",
                         sorted(dirty),
                     )
                 conn.execute("drop table if exists temp.active_event_winners")
@@ -1580,17 +1625,17 @@ class Unibase:
                         from event_variants ev
                         join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
                         join sources s on s.source_id = eo.source_id and s.enabled = 1
-                        {"join dirty_event_keys dirty on dirty.provider = ev.provider and dirty.event_key = ev.event_key" if dirty is not None else ""}
+                        {f"join dirty_event_keys dirty on {dirty_join}" if dirty is not None else ""}
                     ), ranked_variants as (
                         select ranked_sources.*,
                                 row_number() over (
-                                    partition by provider, event_key
+                                    partition by {identity_columns}
                                     order by case when semantics = 'codex_global_dedup' then occurred_at end asc,
                                              case when semantics = 'codex_global_dedup' and lower(trim(model)) = '(unknown)' then 1 else 0 end asc,
                                              priority desc, snapshot_date desc, stable_source_id asc,
                                              scan_generation desc, payload_hash asc
                                 ) variant_rank,
-                               count(*) over (partition by provider, event_key) variant_count
+                               count(*) over (partition by {identity_columns}) variant_count
                         from ranked_sources
                         where source_rank = 1
                     )
@@ -1601,27 +1646,27 @@ class Unibase:
                     conn.execute("delete from active_events")
                     conn.execute("update canonical_events set selected_variant_id = null, conflict_state = 'clean'")
                 else:
+                    active_match = " and ".join(
+                        f"dirty.{column} = active_events.{column}" for column in EVENT_IDENTITY_COLUMNS
+                    )
+                    canonical_match = " and ".join(
+                        f"dirty.{column} = canonical_events.{column}" for column in EVENT_IDENTITY_COLUMNS
+                    )
                     conn.execute(
-                        """
+                        f"""
                         delete from active_events
-                        where exists (
-                            select 1 from dirty_event_keys dirty
-                            where dirty.provider = active_events.provider and dirty.event_key = active_events.event_key
-                        )
+                        where exists (select 1 from dirty_event_keys dirty where {active_match})
                         """
                     )
                     conn.execute(
-                        """
+                        f"""
                         update canonical_events
                         set selected_variant_id = null, conflict_state = 'clean'
-                        where exists (
-                            select 1 from dirty_event_keys dirty
-                            where dirty.provider = canonical_events.provider and dirty.event_key = canonical_events.event_key
-                        )
+                        where exists (select 1 from dirty_event_keys dirty where {canonical_match})
                         """
                     )
                 conn.execute(
-                    """
+                    f"""
                     update canonical_events as canonical
                     set selected_variant_id = winner.event_variant_id,
                         conflict_state = case
@@ -1630,25 +1675,25 @@ class Unibase:
                             else 'clean'
                         end
                     from active_event_winners as winner
-                    where canonical.provider = winner.provider and canonical.event_key = winner.event_key
+                    where {winner_join}
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     insert into active_events(
-                        canonical_event_id, event_variant_id, generation, provider, event_key, stream_key,
-                        timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
-                        input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens,
-                        cost_usd, cost_kind
+                        canonical_event_id, event_variant_id, generation, host_key, profile_key, provider,
+                        event_key, stream_key, timestamp_utc, occurred_at, model, native_provider_id,
+                        semantics, classification, input_tokens, cache_read_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, cost_usd, cost_kind
                     )
-                    select canonical.canonical_event_id, winner.event_variant_id, ?, winner.provider,
-                           winner.event_key, winner.stream_key, winner.timestamp_utc, winner.occurred_at,
-                           winner.model, winner.native_provider_id, winner.semantics, winner.classification,
-                            winner.input_tokens, winner.cache_read_tokens, winner.cache_write_tokens,
-                            winner.output_tokens, winner.reasoning_tokens, winner.cost_usd, winner.cost_kind
+                    select canonical.canonical_event_id, winner.event_variant_id, ?, winner.host_key,
+                           winner.profile_key, winner.provider, winner.event_key, winner.stream_key,
+                           winner.timestamp_utc, winner.occurred_at, winner.model, winner.native_provider_id,
+                            winner.semantics, winner.classification, winner.input_tokens,
+                            winner.cache_read_tokens, winner.cache_write_tokens, winner.output_tokens,
+                            winner.reasoning_tokens, winner.cost_usd, winner.cost_kind
                     from active_event_winners winner
-                    join canonical_events canonical
-                      on canonical.provider = winner.provider and canonical.event_key = winner.event_key
+                    join canonical_events canonical on {winner_join}
                     """,
                     (generation,),
                 )
@@ -1681,16 +1726,16 @@ class Unibase:
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
-    def source_event_keys(self, source_id: str, provider: str) -> set[str]:
+    def source_event_keys(self, source_id: str, host_key: str, profile_key: str, provider: str) -> set[str]:
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
                 """
                 select distinct ev.event_key
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
-                where eo.source_id = ? and ev.provider = ?
+                where eo.source_id = ? and ev.host_key = ? and ev.profile_key = ? and ev.provider = ?
                 """,
-                (source_id, provider),
+                (source_id, host_key, profile_key, provider),
             ).fetchall()
         return {str(row["event_key"]) for row in rows}
 

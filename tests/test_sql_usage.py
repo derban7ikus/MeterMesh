@@ -62,6 +62,7 @@ class SqlUsageTests(unittest.TestCase):
         occurred_at = int(dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp())
         self.db.add_event(f"{provider}-live", None, {
             "provider": provider,
+            "profile_key": unibase.DEFAULT_PROFILE_KEYS[provider],
             "event_key": event_key,
             "stream_key": stream_key,
             "timestamp_utc": timestamp,

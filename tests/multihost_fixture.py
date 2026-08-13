@@ -71,6 +71,19 @@ def _usage(input_tokens, cached=0, output=0, reasoning=0):
     }
 
 
+# One payload written three times inside the default profile: twice into its
+# live sessions and once into its archived_sessions. One profile spans both
+# directories, so this must stay one canonical event however the subtrees
+# underneath are bound (§5, §12 test 6).
+SAME_PROFILE_USAGE = _usage(120, 20, 8, 2)
+SAME_PROFILE_RATE_LIMITS = {"primary": {"used_percent": 11}}
+
+
+def same_profile_event_key() -> str:
+    """The `event_key` the default profile repeats across both its directories."""
+    return codex_usage.make_dedup_key(SAME_PROFILE_USAGE, SAME_PROFILE_RATE_LIMITS)
+
+
 def _session_meta(session_id, model):
     return {
         "timestamp": "2026-07-16T11:59:00Z",
@@ -101,6 +114,7 @@ def _write_state(path: Path, rollouts: list[tuple[str, Path, str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     try:
+        conn.execute("drop table if exists threads")
         conn.execute("create table threads (id text primary key, rollout_path text, model text)")
         conn.executemany(
             "insert into threads values (?, ?, ?)",
@@ -144,18 +158,22 @@ def build_codex_profiles(root: Path) -> Fixture:
     default_shared_rows = [
         _session_meta(SHARED_SESSION_ID, "gpt-5-codex"),
         _token("2026-07-16T12:00:00Z", COLLISION_USAGE, COLLISION_RATE_LIMITS),
-        _token("2026-07-16T12:01:00Z", _usage(120, 20, 8, 2), {"primary": {"used_percent": 11}}),
+        _token("2026-07-16T12:01:00Z", SAME_PROFILE_USAGE, SAME_PROFILE_RATE_LIMITS),
     ]
     default_shared = _write_rows(codex_root / "sessions" / SHARED_RELATIVE_ROLLOUT, default_shared_rows)
     # Same telemetry again inside one profile: this must keep deduplicating.
     default_duplicate = _write_rows(codex_root / "sessions" / "other" / "rollout-default-b.jsonl", [
         _session_meta("22222222-2222-4222-8222-222222222222", "gpt-5-codex"),
-        _token("2026-07-16T12:05:00Z", _usage(120, 20, 8, 2), {"primary": {"used_percent": 11}}),
+        _token("2026-07-16T12:05:00Z", SAME_PROFILE_USAGE, SAME_PROFILE_RATE_LIMITS),
     ])
     # Archived sessions of the SAME profile. Reachable only through state_5.
+    # Its second payload repeats the one in this profile's live sessions: one
+    # profile spans both directories, so this pair must stay deduplicated even
+    # after the profiles are split apart (§5, §12 test 6).
     default_archived = _write_rows(codex_root / "archived_sessions" / "rollout-default-archived.jsonl", [
         _session_meta("33333333-3333-4333-8333-333333333333", "gpt-5-codex"),
         _token("2026-07-16T12:10:00Z", _usage(200, 50, 12, 4), {"primary": {"used_percent": 21}}),
+        _token("2026-07-16T12:11:00Z", SAME_PROFILE_USAGE, SAME_PROFILE_RATE_LIMITS),
     ])
 
     # Codex-Work profile. Same relative rollout path, same session id, and the
@@ -232,6 +250,8 @@ def _build_opencode_db(path: Path) -> None:
     try:
         conn.executescript(
             """
+            drop table if exists message;
+            drop table if exists session;
             create table message(
                 id text primary key,
                 session_id text not null,

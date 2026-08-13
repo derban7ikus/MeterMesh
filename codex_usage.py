@@ -8,7 +8,8 @@ import json
 import re
 from pathlib import Path
 
-from unibase import Unibase, open_source_sqlite_readonly, sanitize_error, stable_id
+from unibase import CODEX_DEFAULT_PROFILE_KEY, Unibase
+from unibase import open_source_sqlite_readonly, sanitize_error, stable_id
 
 
 PARSER_VERSION = 3
@@ -224,13 +225,19 @@ def import_codex_source(
     )
     backup_models = {path.name: model for path, model in state_rollouts.items()} if not is_live else {}
 
-    inventory: list[tuple[Path, str]] = []
+    # Every entry carries the profile the rollout is accounted to. Rollouts
+    # globbed under the configured root are the default profile by definition
+    # (§5). A5 derives the profile of an external subtree; until then every
+    # rollout takes the default sentinel, which is what schema 11 did.
+    inventory: list[tuple[Path, str, str]] = []
     default_paths = set()
     for path in default_files:
         resolved = path.resolve()
         default_paths.add(resolved)
         relative = path.relative_to(root).as_posix()
-        inventory.append((path, f'file:{stable_id("codex", "source-file", relative)}'))
+        inventory.append((
+            path, f'file:{stable_id("codex", "source-file", relative)}', CODEX_DEFAULT_PROFILE_KEY,
+        ))
     for path in (sorted(state_rollouts) if is_live else []):
         if path in default_paths:
             continue
@@ -245,7 +252,7 @@ def import_codex_source(
         if not resolved.is_file():
             state_inventory_complete = False
             continue
-        inventory.append((resolved, external_key))
+        inventory.append((resolved, external_key, CODEX_DEFAULT_PROFILE_KEY))
 
     if require_state_inventory and not state_inventory_complete:
         raise RuntimeError("Codex state inventory is unavailable or incomplete")
@@ -260,9 +267,9 @@ def import_codex_source(
     token_count_events = 0
     minimum_timestamp = None
     maximum_timestamp = None
-    dirty_event_keys: set[tuple[str, str]] = set()
+    dirty_event_keys: set[tuple[str, str, str, str]] = set()
     try:
-        for path, file_key in inventory:
+        for path, file_key, profile_key in inventory:
             seen_paths.append(file_key)
             stat = path.stat()
             previous = unibase.file_checkpoint(source_id, file_key)
@@ -312,6 +319,7 @@ def import_codex_source(
                 event_key = item["dedup_key"]
                 parsed_events.append({
                     "provider": "codex",
+                    "profile_key": profile_key,
                     "event_key": event_key,
                     "stream_key": stream_key,
                     "timestamp_utc": item["timestamp_utc"],

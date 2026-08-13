@@ -171,7 +171,14 @@ def _schema(path: Path, table: str) -> dict:
         "columns": _raw(path, f"pragma table_info({table})"),
         "foreign_keys": _raw(path, f"pragma foreign_key_list({table})"),
         "sql": [
-            (kind, name, re.sub(r'^\s*create\s+(table|index)\s+"?\w+"?\s*', "", sql, flags=re.I).lower())
+            (
+                kind,
+                name,
+                re.sub(
+                    r'^\s*create\s+(table|index)\s+(if\s+not\s+exists\s+)?"?\w+"?\s*',
+                    "", sql, flags=re.I,
+                ).lower(),
+            )
             for kind, name, sql in rows
         ],
     }

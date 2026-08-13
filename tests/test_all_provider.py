@@ -46,6 +46,7 @@ class AllProviderTests(unittest.TestCase):
     ):
         self.db.add_event(f"{provider}-live", None, {
             "provider": provider,
+            "profile_key": unibase.DEFAULT_PROFILE_KEYS[provider],
             "event_key": event_key,
             "stream_key": "same-session-id",
             "timestamp_utc": "2026-07-16T12:00:00Z",
@@ -111,6 +112,7 @@ class AllProviderTests(unittest.TestCase):
     def test_opencode_endpoints_share_one_model_row(self):
         self.db.add_event("opencode-live", None, {
             "provider": "opencode",
+            "profile_key": unibase.OPENCODE_PROFILE_KEY,
             "event_key": "second-endpoint-event",
             "stream_key": "second-endpoint-session",
             "timestamp_utc": "2026-07-16T13:00:00Z",

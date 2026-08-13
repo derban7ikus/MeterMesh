@@ -9,7 +9,8 @@ import os
 import sqlite3
 from pathlib import Path
 
-from unibase import Unibase, default_opencode_data_dir, open_source_sqlite_readonly, sanitize_error, stable_id
+from unibase import LOCAL_HOST_KEY, OPENCODE_PROFILE_KEY, Unibase
+from unibase import default_opencode_data_dir, open_source_sqlite_readonly, sanitize_error, stable_id
 
 
 PARSER_VERSION = 2
@@ -111,6 +112,8 @@ def _event_from_row(row: sqlite3.Row) -> dict | None:
     occurred_at = timestamp_ms // 1000
     return {
         "provider": "opencode",
+        # OpenCode has one profile, so its scope is the provider sentinel (§3).
+        "profile_key": OPENCODE_PROFILE_KEY,
         "event_key": stable_id("opencode", "message", identity),
         "stream_key": stream_key,
         "timestamp_utc": dt.datetime.fromtimestamp(occurred_at, dt.timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -213,7 +216,9 @@ def import_opencode_source(
                 for row in active_ids
                 if row["id"]
             ]
-            existing_keys = unibase.source_event_keys(source_id, "opencode")
+            existing_keys = unibase.source_event_keys(
+                source_id, LOCAL_HOST_KEY, OPENCODE_PROFILE_KEY, "opencode"
+            )
             missing_older_event = any(
                 event_key not in existing_keys and updated_at < cursor_time
                 for event_key, updated_at in active_key_times
@@ -278,7 +283,8 @@ def import_opencode_source(
             dirty_event_keys = unibase.add_events(source_id, source_file_id, parsed_events, scan_generation)
         else:
             dirty_event_keys = unibase.replace_source_event_updates(
-                source_id, source_file_id, "opencode", parsed_events, all_event_keys, scan_generation
+                source_id, source_file_id, LOCAL_HOST_KEY, OPENCODE_PROFILE_KEY, "opencode",
+                parsed_events, all_event_keys, scan_generation
             )
         cursor = (
             max_cursor
