@@ -1,6 +1,16 @@
 # MeterMesh multi-host — handoff
 
-**Status as of 2026-08-13:** design approved, §6 answered, Stage A **cleared to start**. The §12 fixture and the invariant harness are built (`tests/multihost_fixture.py`, `tests/test_multihost_fixture.py`); no product code changed yet. Base commit `37718f2`. **The task breakdown is §15; the next task is `A1`.**
+**Status as of 2026-08-13:** design approved, §6 answered, Stage A in progress. `A1`–`A5` are committed on branch `feat/multihost-stage-a`. Base commit `37718f2`. **The task breakdown is §15; the next task is `A6`, and §17 holds its design and everything else a new session needs.**
+
+| Commit | Task |
+|---|---|
+| `bcc7483` | handoff doc, §12 fixture, invariant harness |
+| `3f6565b` | `A1` schema 12 layout and the Codex subtree registry |
+| `3a8735a` | `A2` migrate schema 11 → 12, baseline only |
+| `8425c89` | `A3`+`A4` carry the profile through the writer and the projection |
+| `c3e4f82` | `A5` derive a Codex profile from the state inventory |
+
+Suite: `PYTHONPATH=.:tests python3 -m unittest discover -s tests -p "test_*.py"` — 179 tests, green. `node --test tests/*.test.mjs` — 46 tests, green.
 
 Tracking issue: <https://github.com/Greenleaf77/MeterMesh/issues/13>
 
@@ -353,12 +363,20 @@ Widen the dirty-key tuple and every write that keys on `(provider, event_key)`: 
 **`A4` — read path and projection carry the profile**
 `rebuild_active_events` (`unibase.py:1207`) and `reconcile_source_files` (`unibase.py:1152`) key on `(host_key, profile_key, provider, event_key)`.
 *Gate:* §12 test 6 — same-profile `sessions`/`archived_sessions` deduplication stays intact.
+*Decided while writing `A3`+`A4`:* they are **one commit**. `A3`'s gate is a green suite, and the suite cannot be green while the writer names a profile the projection ignores. One helper, `event_identity()`, produces the tuple, and `EVENT_IDENTITY_COLUMNS` builds the SQL for it, so no query can key on part of the tuple by accident.
+*Also decided:* `profile_key` is **required** in the event dict, not defaulted per provider. A Codex event that quietly took the default profile because a caller forgot to name one would merge two profiles again. `host_key` still defaults to `'local'` until `B1`. The cost is that every synthetic event in the suite names a profile; that churn is the widened contract, visible.
+*Also decided:* the fixture gained one payload. The default profile now repeats a payload across its live `sessions` **and** its `archived_sessions`, because §12 test 6 had no data to stand on otherwise, and that pair is exactly what `A6` must not split. It moves no measured baseline in §16.
+*Extra gate now in place:* a fresh schema 12 import of the fixture reproduces the schema 11 import exactly — same identity rows, stored key bytes, totals, and surrogate-ID sums in the Requests snapshot token (`tests/test_profile_identity.py`). That is a stronger statement than the migration test, and it is what proves identity widened rather than changed.
 
 **`A5` — subtree → profile derivation**
 Derive the opaque `subtree_key` → `profile_key` mapping from a complete `state_5.sqlite` inventory, transiently. Default-globbed `file:…` rollouts bind to the default profile deterministically. `sessions` and `archived_sessions` of one profile resolve to one `profile_key`. **Persist no path** (§4).
 *Files:* `codex_usage.py` around `_state_rollouts` / `_validated_state_rollout`.
+*Shipped as:* `codex_usage.subtree_key(sessions_root)`, `codex_usage.profile_key_for(sessions_root, default_root)`, `codex_usage.state_profile_map(state_path, default_root) -> (dict[subtree_key, profile_key], complete)`, plus `Unibase.codex_subtree_bindings()` and `Unibase.binding_revision()`.
+*Decided while writing `A5`:* a derived `profile_key` is `stable_id("codex", "profile", <profile home>)` — the profile home is `sessions_root.parent`, which is why both directories of one profile resolve to one key. It is a digest, the same shape as the `subtree_key` bytes that already ship, so no path is stored.
+*Also decided:* the mapping is a **candidate only**. What a subtree is accounted to is what `codex_subtrees` says; only `A6` may change that. Letting an ordinary import attribute occurrences straight from a fresh inventory would be the partial rebinding §6 rule 4 forbids.
+*Also decided:* there is no ambiguity to detect inside the derivation. Both keys come from the *resolved* directory, so two inventory rows reaching one directory by different names agree by construction. Ambiguity is a property of registry-versus-candidate disagreement, and it belongs to `A6`.
 
-**`A6` — proven correction transaction**
+**`A6` — proven correction transaction** — **NEXT. Design in §17, nothing written yet.**
 The §5 steps 1–7 as one transaction, then mark the bindings `proven` and advance `binding_revision`. Abort the whole rebinding if any relevant occurrence is unmapped or multiply mapped (§6 rule 4).
 *Gate:* §12 tests 2 and 5. The fixture's collision must become two canonical events and two streams, and every other number must stay equal.
 
@@ -411,7 +429,7 @@ Extend `tests/multihost_fixture.py` with a before/after migration harness, and a
 
 ### 15.8 Order and parallelism
 
-`A1` → `A2` is the critical path and must land first; nothing else can be validated until the baseline provably moves no number. `A3` and `A4` follow together. `A5` → `A6` → `A7` → `A8` are sequential because each consumes the previous one's state. `A9` depends only on `A8`'s `binding_revision` column, so it can be written in parallel. `A10` grows with every task and is not a separate final step.
+`A1` → `A2` is the critical path and must land first; nothing else can be validated until the baseline provably moves no number. `A3` and `A4` follow together — they landed as one commit, for the reason recorded under `A4`. `A5` → `A6` → `A7` → `A8` are sequential because each consumes the previous one's state. `A9` depends only on `A8`'s `binding_revision` column, so it can be written in parallel; the column exists already (`app_settings.binding_revision`, plus a per-row stamp on `codex_subtrees`), so `A9` is unblocked today. `A10` grows with every task and is not a separate final step.
 
 In Stage B, `B2` is independent of everything and can be done at any time. `B4` and `B5` are mechanical and parallel once `B1` lands.
 
@@ -433,6 +451,10 @@ In Stage B, `B2` is independent of everything and can be done at any time. `B4` 
 
 `tests/test_migration_11_to_12.py` — the `A2` gate: no number moves, every surrogate ID survives, every row takes the local host and its default profile, every existing subtree registers as `fallback_unresolved`, the registry stores no path, and the migrated layout equals a fresh schema 12 layout. One test deletes every provider file before migrating, which is how §12's "no provider file is reparsed" is proven rather than asserted.
 
+`tests/test_profile_identity.py` — the `A3`+`A4` gate: a fresh schema 12 import equals the schema 11 import field for field, every written row carries a host and a profile, and §12 test 6 (one profile spanning `sessions` and `archived_sessions` stays one canonical event, keyed by `same_profile_event_key()`).
+
+`tests/test_codex_profile_binding.py` — the `A5` gate: both directories of one profile resolve to one profile, the configured root is the default sentinel, the two fixture profiles are distinct, no derived key carries a path, a missing / unreadable / partly unusable inventory is reported incomplete, a symlinked profile home is not a second profile, and the registry readers report what the migration seeded.
+
 Measured schema 11 behaviour of the fixture (the pre-migration baseline):
 
 | Fact | Value |
@@ -442,5 +464,52 @@ Measured schema 11 behaviour of the fixture (the pre-migration baseline):
 | Streams for the shared session ID | 1, spanning both profiles |
 | `external:` subtrees | 3 — default `archived_sessions`, Codex-Work `sessions`, Codex-Work `archived_sessions` |
 | Claude / OpenCode active events | 2 / 1, deduplicated |
+| Occurrences of `same_profile_event_key()` | 4 — two default live rollouts, the default `archived_sessions`, and the default backup. One canonical event, and it must stay one |
 
 Stage A must turn the first three rows into two canonical events, two streams and an unchanged count for every other row.
+
+## 17. Where `A6` stands
+
+Nothing is written. This is the design worked out before the session stopped, plus the two things it uncovered that change other tasks.
+
+### 17.1 Shape
+
+The correction is not part of the file scan. It is a relational transformation over data already indexed, and it must run **before** the scan of a live Codex source, so the scan sees final bindings. Put it in `codex_usage.py` next to `state_profile_map()` and call it from `import_codex_source()` for live sources.
+
+```text
+candidate, complete = state_profile_map(state_path, root)
+if not complete:            -> do nothing at all (rule 3: keep proven bindings, keep the projection)
+bindings = unibase.codex_subtree_bindings()
+target profile of a source file:
+    file:…                  -> CODEX_DEFAULT_PROFILE_KEY          (§5, deterministic)
+    external:<subtree>:…    -> candidate[subtree]                 (absent -> unmapped -> abort everything)
+    no source file at all   -> unmapped -> abort everything
+```
+
+Then one transaction: split variants whose occurrences no longer agree on a profile, move the occurrences, split or merge the canonical rows, rebuild only the affected projection, garbage-collect, `pragma foreign_key_check`, commit, mark those subtrees `proven`, advance `binding_revision` in `app_settings`.
+
+### 17.2 Survivor rule
+
+§5 wants one deterministic survivor per split. Use: **if the row's current `profile_key` is among the target profiles, that row keeps its surrogate ID**; otherwise the lexicographically smallest target profile keeps it. Additional profiles get new rows. After the migration baseline everything is on the default sentinel, so this keeps every default-profile ID exactly where it was and gives Codex-Work new IDs — which is the outcome §5's preservation contract asks for.
+
+`event_occurrences` has the primary key `(event_variant_id, source_id, source_file_id)`, so moving an occurrence is `insert or ignore` into the new variant then `delete` from the old one, never an `update` that could collide.
+
+### 17.3 Ambiguity is registry-versus-candidate
+
+`A5` established that the derivation itself cannot be ambiguous. The abort conditions for `A6` are therefore:
+
+- a stored `external:` subtree the candidate mapping does not name — **unmapped**;
+- a Codex occurrence with no source file — **unmapped**;
+- a subtree the registry already marks `proven` under a different profile than the candidate — **ambiguous** (§6 rule 3 and §5's "profile-move continuity is out of scope" meet here; keep the proven binding, abort the correction).
+
+### 17.4 Uncovered: the read plane counts sessions across profiles
+
+`dashboard_api.py:1597` and `:1604` build sessions as `(provider, stream_key)`. The two profiles in the fixture share a session ID on purpose, so after the split the events divide but the session count does **not** — the dashboard would still report one session where §12 requires "cross-profile events and sessions are independent".
+
+Session identity in the read plane has to become `(host_key, profile_key, provider, stream_key)`: `_usage_session_rows` (`dashboard_api.py:1251`) must select both columns, and the four session sets around `:1590` must key on them. Do it as part of `A6`, because `A6`'s gate is the sessions half of §12 test 2.
+
+Consequence for the gate: `snapshot()['usage']` **will** move — Codex sessions go from 4 to 5 — and that is the exact demonstrated correction §5 allows. The `A6` test must assert the shape of the change, not `differences(...) == []`.
+
+### 17.5 `logical_streams` holds no rows
+
+Nothing in the product writes `logical_streams` or `record_variants`; they exist in the schema and are empty. §5 step 4 says "split or merge canonical rows and logical streams by profile", and for the split that is a no-op. Do not write speculative code for it. "Two streams for the shared session ID" means two `(profile_key, stream_key)` pairs in `active_events`, which follows from splitting the events plus §17.4.
