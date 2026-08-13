@@ -298,7 +298,6 @@ def import_codex_source(
     # A complete inventory is only a candidate until the relational
     # correction proves it against the registry. Incomplete discovery leaves
     # already-proven bindings and the active projection untouched.
-    bindings = unibase.codex_subtree_bindings()
     if is_live:
         candidate, candidate_complete = state_profile_map(
             state_path or root / "state_5.sqlite", root.resolve()
@@ -307,11 +306,13 @@ def import_codex_source(
         if candidate_complete:
             unibase.apply_codex_profile_bindings(candidate)
         bindings = unibase.codex_subtree_bindings()
+    else:
+        bindings = unibase.codex_subtree_bindings()
 
     # Every entry carries the profile the rollout is accounted to. Rollouts
     # globbed under the configured root are the default profile by definition
-    # (§5). A5 derives the profile of an external subtree; until then every
-    # rollout takes the default sentinel, which is what schema 11 did.
+    # (§5). External rollouts use the committed subtree binding; an unresolved
+    # migration fallback remains the default sentinel until §5 proves it.
     inventory: list[tuple[Path, str, str]] = []
     default_paths = set()
     for path in default_files:
@@ -449,7 +450,7 @@ def import_codex_source(
             seen_paths,
             rebuild_active=False,
             dirty_event_keys=dirty_event_keys,
-            complete=not non_destructive,
+            complete=(not non_destructive and (not is_live or state_inventory_complete)),
         )
         if is_live and not state_inventory_complete:
             unibase.mark_source_error(source_id, "Codex state inventory is incomplete; retained committed data")

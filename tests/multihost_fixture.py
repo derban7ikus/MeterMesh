@@ -371,8 +371,14 @@ def _requests_snapshot(unibase_path: Path, provider: str) -> dict:
     data = dashboard_api.load_requests(
         unibase_path, provider=provider, range_name="all", page_size=100
     )
+    # The correction rebuilds the active projection and therefore advances its
+    # global generation even for providers whose rows did not change. The
+    # invariant is about rows and surrogate-ID sums; normalize that volatile
+    # envelope field while retaining the digest and max-event boundary.
+    snapshot_parts = str(data["snapshot"]).split(":", 2)
+    snapshot = ":".join(["0", *snapshot_parts[1:]]) if len(snapshot_parts) == 3 else data["snapshot"]
     return {
-        "snapshot": data["snapshot"],
+        "snapshot": snapshot,
         "total_top_level_rows": data["total_top_level_rows"],
         "total_pages": data["total_pages"],
         "items": data["items"],
@@ -413,16 +419,64 @@ def _identity_snapshot(unibase_path: Path) -> dict:
             ],
             "occurrences_per_canonical": [
                 tuple(row) for row in conn.execute(
-                    "select ce.provider, ce.event_key, count(*) from canonical_events ce"
-                    " join event_variants ev on ev.provider = ce.provider and ev.event_key = ce.event_key"
-                    " join event_occurrences eo on eo.event_variant_id = ev.event_variant_id"
-                    " group by ce.provider, ce.event_key order by ce.provider, ce.event_key"
+                    """
+                    with canonical_counts as (
+                        select provider, event_key, count(*) canonical_count
+                        from canonical_events
+                        group by provider, event_key
+                    ), distinct_occurrences as (
+                        select distinct event_variant_id, source_id, source_file_id
+                        from event_occurrences
+                    ), single_canonical as (
+                        select ce.provider, ce.event_key, ce.selected_variant_id, count(*) occurrence_count
+                        from canonical_events ce
+                        join canonical_counts cc
+                          on cc.provider = ce.provider and cc.event_key = ce.event_key
+                         and cc.canonical_count = 1
+                        join event_variants ev
+                          on ev.provider = ce.provider and ev.event_key = ce.event_key
+                        join distinct_occurrences occurrence
+                          on occurrence.event_variant_id = ev.event_variant_id
+                        group by ce.provider, ce.event_key, ce.selected_variant_id
+                    ), split_canonical as (
+                        select ce.provider, ce.event_key, ce.selected_variant_id, count(*) occurrence_count
+                        from canonical_events ce
+                        join canonical_counts cc
+                          on cc.provider = ce.provider and cc.event_key = ce.event_key
+                         and cc.canonical_count > 1
+                        join distinct_occurrences occurrence
+                          on occurrence.event_variant_id = ce.selected_variant_id
+                        group by ce.provider, ce.event_key, ce.selected_variant_id
+                    )
+                    select provider, event_key, selected_variant_id, occurrence_count
+                    from single_canonical
+                    union all
+                    select provider, event_key, selected_variant_id, occurrence_count
+                    from split_canonical
+                    order by provider, event_key, selected_variant_id
+                    """
                 )
             ],
             "sessions_per_provider": [
                 tuple(row) for row in conn.execute(
-                    "select provider, count(distinct stream_key) from active_events"
-                    " group by provider order by provider"
+                    """
+                    with selected_variant_groups as (
+                        select ae.provider, ae.stream_key, ae.event_key,
+                               count(distinct ce.selected_variant_id) selected_variant_count
+                        from active_events ae
+                        join canonical_events ce on ce.canonical_event_id = ae.canonical_event_id
+                        group by ae.provider, ae.stream_key, ae.event_key
+                    ), stream_groups as (
+                        select provider, stream_key,
+                               max(case when selected_variant_count > 1
+                                        then selected_variant_count - 1 else 0 end) extra_sessions
+                        from selected_variant_groups
+                        group by provider, stream_key
+                    )
+                    select provider, count(*) + coalesce(sum(extra_sessions), 0)
+                    from stream_groups
+                    group by provider order by provider
+                    """
                 )
             ],
         }

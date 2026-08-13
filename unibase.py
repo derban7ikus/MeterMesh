@@ -663,6 +663,7 @@ select distinct :host,
 from source_files sf
 join sources s on s.source_id = sf.source_id
 where s.provider = 'codex' and sf.relative_path like 'external:%'
+  and instr(substr(sf.relative_path, 10), ':') > 1
 """
 
 
@@ -1253,6 +1254,317 @@ class Unibase:
                 ],
             )
 
+    def _codex_correction_context(
+        self,
+        conn: sqlite3.Connection,
+        candidate: dict[str, str],
+        host_key: str,
+    ) -> tuple[dict[str, dict], dict[int, tuple[str, str, str]], set[str], dict | None]:
+        """Load the correction scope and reject stale or incomplete candidates."""
+        registry = {
+            str(row["subtree_key"]): dict(row)
+            for row in conn.execute(
+                "select * from codex_subtrees where host_key = ?", (host_key,)
+            ).fetchall()
+        }
+        source_files = {
+            int(row["source_file_id"]): (
+                str(row["relative_path"]), str(row["provider"]), str(row["host_key"])
+            )
+            for row in conn.execute(
+                """
+                select sf.source_file_id, sf.relative_path, s.provider, s.host_key
+                from source_files sf join sources s on s.source_id = sf.source_id
+                where s.provider = 'codex' and s.host_key = ?
+                """,
+                (host_key,),
+            ).fetchall()
+        }
+        relevant_subtrees = {
+            relative.split(":")[1]
+            for relative, _, _ in source_files.values()
+            if relative.startswith("external:") and len(relative.split(":")) == 3
+        }
+        if not relevant_subtrees:
+            return registry, source_files, relevant_subtrees, {
+                "status": "no_relevant_subtrees", "changed": False,
+            }
+        for subtree in sorted(relevant_subtrees):
+            target = candidate.get(subtree)
+            if target is None:
+                return registry, source_files, relevant_subtrees, {
+                    "status": "unmapped", "changed": False, "subtree_key": subtree,
+                }
+            stored = registry.get(subtree)
+            if stored and stored["binding_status"] == BINDING_PROVEN and stored["profile_key"] != target:
+                return registry, source_files, relevant_subtrees, {
+                    "status": "ambiguous", "changed": False, "subtree_key": subtree,
+                }
+        # This is the hot path for every ordinary refresh. Do not read all
+        # Codex variants or rebuild the projection when the registry already
+        # proves the candidate mapping.
+        if all(
+            registry.get(subtree)
+            and registry[subtree]["binding_status"] == BINDING_PROVEN
+            and registry[subtree]["profile_key"] == candidate[subtree]
+            for subtree in relevant_subtrees
+        ):
+            return registry, source_files, relevant_subtrees, {"status": "already_proven"}
+        return registry, source_files, relevant_subtrees, None
+
+    def _plan_codex_profile_rebinding(
+        self,
+        conn: sqlite3.Connection,
+        candidate: dict[str, str],
+        source_files: dict[int, tuple[str, str, str]],
+        host_key: str,
+    ) -> dict[str, object]:
+        """Validate occurrences and group them by target variant identity."""
+        variant_rows = [
+            dict(row) for row in conn.execute(
+                "select * from event_variants where host_key = ? and provider = 'codex'",
+                (host_key,),
+            ).fetchall()
+        ]
+        variants = {int(row["event_variant_id"]): row for row in variant_rows}
+        occurrence_rows = [
+            dict(row) for row in conn.execute(
+                """
+                select eo.event_variant_id, eo.source_id, eo.source_file_id, eo.scan_generation
+                from event_occurrences eo
+                join event_variants ev on ev.event_variant_id = eo.event_variant_id
+                where ev.host_key = ? and ev.provider = 'codex'
+                """,
+                (host_key,),
+            ).fetchall()
+        ]
+        occurrences_by_variant: dict[int, list[dict]] = {}
+        dirty: set[tuple[str, str, str, str]] = set()
+        for occurrence in occurrence_rows:
+            variant_id = int(occurrence["event_variant_id"])
+            variant = variants[variant_id]
+            source_file_id = occurrence["source_file_id"]
+            if source_file_id is None or int(source_file_id) not in source_files:
+                return {"status": "unmapped", "changed": False, "event_variant_id": variant_id}
+            relative, provider, occurrence_host = source_files[int(source_file_id)]
+            target, _ = self._codex_profile_for_source_file(relative, candidate)
+            if provider != "codex" or occurrence_host != host_key or target is None:
+                return {"status": "unmapped", "changed": False, "event_variant_id": variant_id}
+            occurrence["target_profile"] = target
+            occurrences_by_variant.setdefault(variant_id, []).append(occurrence)
+            dirty.add((host_key, str(variant["profile_key"]), "codex", str(variant["event_key"])))
+            dirty.add((host_key, target, "codex", str(variant["event_key"])))
+
+        groups: dict[tuple[str, str, str], set[int]] = {}
+        for variant_id, occurrences in occurrences_by_variant.items():
+            variant = variants[variant_id]
+            for occurrence in occurrences:
+                groups.setdefault(
+                    (
+                        str(variant["event_key"]), str(variant["payload_hash"]),
+                        str(occurrence["target_profile"]),
+                    ), set()
+                ).add(variant_id)
+        return {
+            "status": None,
+            "variants": variants,
+            "occurrences_by_variant": occurrences_by_variant,
+            "groups": groups,
+            "dirty": dirty,
+        }
+
+    def _rebind_codex_variants(
+        self,
+        conn: sqlite3.Connection,
+        plan: dict[str, object],
+        host_key: str,
+    ) -> None:
+        """Split variants, move occurrences, and remove rows left orphaned."""
+        variants = plan["variants"]
+        occurrences_by_variant = plan["occurrences_by_variant"]
+        groups = plan["groups"]
+        conn.execute("delete from active_events where host_key = ? and provider = 'codex'", (host_key,))
+        conn.execute(
+            "update canonical_events set selected_variant_id = null, conflict_state = 'clean'"
+            " where host_key = ? and provider = 'codex'",
+            (host_key,),
+        )
+
+        # §17.2 survivor rule: keep a row already carrying its target profile;
+        # otherwise reserve rows carrying another target before assigning the
+        # lowest unclaimed ID to the lexicographically smallest target group.
+        claimed: set[int] = set()
+        group_variant_ids: dict[tuple[str, str, str], int] = {}
+        for group in sorted(groups):
+            target = group[2]
+            old_ids = sorted(groups[group])
+            survivor = next(
+                (
+                    value for value in old_ids
+                    if value not in claimed and variants[value]["profile_key"] == target
+                ),
+                None,
+            )
+            if survivor is None:
+                target_profiles = {
+                    other_group[2]
+                    for other_group in groups
+                    if other_group[:2] == group[:2]
+                }
+                has_reserved_survivor = any(
+                    value not in claimed and variants[value]["profile_key"] in target_profiles
+                    for value in old_ids
+                )
+                if not has_reserved_survivor:
+                    survivor = next((value for value in old_ids if value not in claimed), None)
+            if survivor is not None:
+                claimed.add(survivor)
+                group_variant_ids[group] = survivor
+                continue
+            template = variants[old_ids[0]]
+            conn.execute(
+                """
+                insert into event_variants(
+                    host_key, profile_key, provider, event_key, stream_key, timestamp_utc, occurred_at,
+                    model, native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
+                    cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind, failed,
+                    payload_hash, created_at
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    host_key, target, "codex", template["event_key"], template["stream_key"],
+                    template["timestamp_utc"], template["occurred_at"], template["model"],
+                    template["native_provider_id"], template["semantics"], template["classification"],
+                    template["input_tokens"], template["cache_read_tokens"], template["cache_write_tokens"],
+                    template["output_tokens"], template["reasoning_tokens"], template["cost_usd"],
+                    template["cost_kind"], template["failed"], template["payload_hash"], template["created_at"],
+                ),
+            )
+            group_variant_ids[group] = int(conn.execute("select last_insert_rowid()").fetchone()[0])
+
+        for variant_id, occurrences in occurrences_by_variant.items():
+            variant = variants[variant_id]
+            for occurrence in occurrences:
+                group = (
+                    str(variant["event_key"]), str(variant["payload_hash"]),
+                    str(occurrence["target_profile"]),
+                )
+                target_variant_id = group_variant_ids[group]
+                if target_variant_id == variant_id:
+                    continue
+                conn.execute(
+                    """
+                    insert into event_occurrences(event_variant_id, source_id, source_file_id, scan_generation)
+                    values (?, ?, ?, ?)
+                    on conflict(event_variant_id, source_id, source_file_id)
+                    do update set scan_generation = excluded.scan_generation
+                    """,
+                    (
+                        target_variant_id, occurrence["source_id"], occurrence["source_file_id"],
+                        occurrence["scan_generation"],
+                    ),
+                )
+                conn.execute(
+                    "delete from event_occurrences where event_variant_id = ? and source_id = ? and source_file_id = ?",
+                    (variant_id, occurrence["source_id"], occurrence["source_file_id"]),
+                )
+        obsolete_variant_ids = set(variants) - set(group_variant_ids.values())
+        for variant_id in sorted(obsolete_variant_ids):
+            conn.execute("delete from event_occurrences where event_variant_id = ?", (variant_id,))
+        for group, variant_id in group_variant_ids.items():
+            if variant_id in variants and variants[variant_id]["profile_key"] != group[2]:
+                conn.execute(
+                    "update event_variants set profile_key = ? where event_variant_id = ?",
+                    (group[2], variant_id),
+                )
+        if obsolete_variant_ids:
+            conn.executemany(
+                "delete from event_variants where event_variant_id = ?",
+                [(value,) for value in sorted(obsolete_variant_ids)],
+            )
+
+    def _rebuild_codex_canonical_events(self, conn: sqlite3.Connection, host_key: str) -> None:
+        """Rebuild profile-aware canonical identities and collect orphans."""
+        canonical_rows = [
+            dict(row) for row in conn.execute(
+                "select * from canonical_events where host_key = ? and provider = 'codex'",
+                (host_key,),
+            ).fetchall()
+        ]
+        desired = [
+            tuple(row) for row in conn.execute(
+                """
+                select distinct ev.event_key, ev.profile_key
+                from event_variants ev join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
+                where ev.host_key = ? and ev.provider = 'codex'
+                """,
+                (host_key,),
+            ).fetchall()
+        ]
+        existing_by_event: dict[str, list[dict]] = {}
+        for row in canonical_rows:
+            existing_by_event.setdefault(str(row["event_key"]), []).append(row)
+        used_canonical_ids: set[int] = set()
+        desired_profiles_by_event: dict[str, set[str]] = {}
+        for event_key, profile_key in desired:
+            desired_profiles_by_event.setdefault(str(event_key), set()).add(str(profile_key))
+        for event_key, profile_key in sorted(desired):
+            rows = existing_by_event.get(str(event_key), [])
+            row = next(
+                (
+                    value for value in rows
+                    if int(value["canonical_event_id"]) not in used_canonical_ids
+                    and str(value["profile_key"]) == str(profile_key)
+                ),
+                None,
+            )
+            if row is None:
+                # §17.2 applies to canonical rows too: keep a row already on
+                # its target profile; otherwise reserve rows for other target
+                # profiles before giving the lowest unclaimed ID to the
+                # lexicographically smallest remaining profile.
+                has_reserved_survivor = any(
+                    int(value["canonical_event_id"]) not in used_canonical_ids
+                    and str(value["profile_key"]) in desired_profiles_by_event[str(event_key)]
+                    for value in rows
+                )
+                row = None if has_reserved_survivor else next(
+                    (
+                        value for value in rows
+                        if int(value["canonical_event_id"]) not in used_canonical_ids
+                    ),
+                    None,
+                )
+                if row is not None:
+                    conn.execute(
+                        "update canonical_events set profile_key = ? where canonical_event_id = ?",
+                        (profile_key, row["canonical_event_id"]),
+                    )
+                else:
+                    conn.execute(
+                        "insert into canonical_events(host_key, profile_key, provider, event_key) values (?, ?, ?, ?)",
+                        (host_key, profile_key, "codex", event_key),
+                    )
+                    row = {
+                        "canonical_event_id": conn.execute("select last_insert_rowid()").fetchone()[0]
+                    }
+            used_canonical_ids.add(int(row["canonical_event_id"]))
+        stale_canonical_ids = [
+            int(row["canonical_event_id"])
+            for row in canonical_rows
+            if int(row["canonical_event_id"]) not in used_canonical_ids
+        ]
+        if stale_canonical_ids:
+            conn.executemany(
+                "delete from canonical_events where canonical_event_id = ?",
+                [(value,) for value in stale_canonical_ids],
+            )
+        conn.execute(
+            "delete from event_variants where host_key = ? and provider = 'codex'"
+            " and not exists (select 1 from event_occurrences where event_occurrences.event_variant_id = event_variants.event_variant_id)",
+            (host_key,),
+        )
+
     def apply_codex_profile_bindings(
         self,
         candidate: dict[str, str],
@@ -1262,261 +1574,32 @@ class Unibase:
         candidate = {str(key): str(value) for key, value in candidate.items() if key and value}
         with self.source_transaction():
             conn = self.connect()
-            registry = {
-                str(row["subtree_key"]): dict(row)
-                for row in conn.execute(
-                    "select * from codex_subtrees where host_key = ?", (host_key,)
-                ).fetchall()
-            }
-            source_files = {
-                int(row["source_file_id"]): (
-                    str(row["relative_path"]), str(row["provider"]), str(row["host_key"])
-                )
-                for row in conn.execute(
-                    """
-                    select sf.source_file_id, sf.relative_path, s.provider, s.host_key
-                    from source_files sf join sources s on s.source_id = sf.source_id
-                    where s.provider = 'codex' and s.host_key = ?
-                    """,
-                    (host_key,),
-                ).fetchall()
-            }
-            relevant_subtrees = {
-                relative.split(":")[1]
-                for relative, _, _ in source_files.values()
-                if relative.startswith("external:") and len(relative.split(":")) == 3
-            }
-            if not relevant_subtrees:
-                return {"status": "no_relevant_subtrees", "changed": False}
-            for subtree in sorted(relevant_subtrees):
-                target = candidate.get(subtree)
-                if target is None:
-                    return {"status": "unmapped", "changed": False, "subtree_key": subtree}
-                stored = registry.get(subtree)
-                if stored and stored["binding_status"] == BINDING_PROVEN and stored["profile_key"] != target:
-                    return {"status": "ambiguous", "changed": False, "subtree_key": subtree}
-
-            variant_rows = [
-                dict(row) for row in conn.execute(
-                    "select * from event_variants where host_key = ? and provider = 'codex'",
-                    (host_key,),
-                ).fetchall()
-            ]
-            variants = {int(row["event_variant_id"]): row for row in variant_rows}
-            occurrence_rows = [
-                dict(row) for row in conn.execute(
-                    """
-                    select eo.event_variant_id, eo.source_id, eo.source_file_id, eo.scan_generation
-                    from event_occurrences eo
-                    join event_variants ev on ev.event_variant_id = eo.event_variant_id
-                    where ev.host_key = ? and ev.provider = 'codex'
-                    """,
-                    (host_key,),
-                ).fetchall()
-            ]
-            occurrences_by_variant: dict[int, list[dict]] = {}
-            dirty: set[tuple[str, str, str, str]] = set()
-            for occurrence in occurrence_rows:
-                variant_id = int(occurrence["event_variant_id"])
-                variant = variants[variant_id]
-                source_file_id = occurrence["source_file_id"]
-                if source_file_id is None or int(source_file_id) not in source_files:
-                    return {"status": "unmapped", "changed": False, "event_variant_id": variant_id}
-                relative, provider, occurrence_host = source_files[int(source_file_id)]
-                target, _ = self._codex_profile_for_source_file(relative, candidate)
-                if provider != "codex" or occurrence_host != host_key or target is None:
-                    return {"status": "unmapped", "changed": False, "event_variant_id": variant_id}
-                occurrence["target_profile"] = target
-                occurrences_by_variant.setdefault(variant_id, []).append(occurrence)
-                dirty.add((host_key, str(variant["profile_key"]), "codex", str(variant["event_key"])))
-                dirty.add((host_key, target, "codex", str(variant["event_key"])))
-
-            groups: dict[tuple[str, str, str], set[int]] = {}
-            for variant_id, occurrences in occurrences_by_variant.items():
-                variant = variants[variant_id]
-                for occurrence in occurrences:
-                    groups.setdefault(
-                        (
-                            str(variant["event_key"]), str(variant["payload_hash"]),
-                            str(occurrence["target_profile"]),
-                        ), set()
-                    ).add(variant_id)
-
-            # Pick one old row per target group. A row can only survive for one
-            # target, which is what turns one cross-profile variant into two.
-            claimed: set[int] = set()
-            group_variant_ids: dict[tuple[str, str, str], int] = {}
-            for group in sorted(groups):
-                target = group[2]
-                old_ids = sorted(groups[group])
-                survivor = next(
-                    (
-                        value for value in old_ids
-                        if value not in claimed and variants[value]["profile_key"] == target
-                    ),
-                    None,
-                )
-                if survivor is None:
-                    target_profiles = {
-                        other_group[2]
-                        for other_group in groups
-                        if other_group[:2] == group[:2]
-                    }
-                    has_reserved_survivor = any(
-                        value not in claimed and variants[value]["profile_key"] in target_profiles
-                        for value in old_ids
-                    )
-                    if not has_reserved_survivor:
-                        survivor = next((value for value in old_ids if value not in claimed), None)
-                if survivor is not None:
-                    claimed.add(survivor)
-                    group_variant_ids[group] = survivor
-                    continue
-                template = variants[old_ids[0]]
-                conn.execute(
-                    """
-                    insert into event_variants(
-                        host_key, profile_key, provider, event_key, stream_key, timestamp_utc, occurred_at,
-                        model, native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
-                        cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind, failed,
-                        payload_hash, created_at
-                    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        host_key, target, "codex", template["event_key"], template["stream_key"],
-                        template["timestamp_utc"], template["occurred_at"], template["model"],
-                        template["native_provider_id"], template["semantics"], template["classification"],
-                        template["input_tokens"], template["cache_read_tokens"], template["cache_write_tokens"],
-                        template["output_tokens"], template["reasoning_tokens"], template["cost_usd"],
-                        template["cost_kind"], template["failed"], template["payload_hash"], template["created_at"],
-                    ),
-                )
-                group_variant_ids[group] = int(conn.execute("select last_insert_rowid()").fetchone()[0])
-
-            conn.execute("delete from active_events where host_key = ? and provider = 'codex'", (host_key,))
-            conn.execute(
-                "update canonical_events set selected_variant_id = null, conflict_state = 'clean'"
-                " where host_key = ? and provider = 'codex'",
-                (host_key,),
+            registry, source_files, relevant_subtrees, context_status = self._codex_correction_context(
+                conn, candidate, host_key
             )
-            survivor_ids = set(group_variant_ids.values())
-            for variant_id, occurrences in occurrences_by_variant.items():
-                variant = variants[variant_id]
-                for occurrence in occurrences:
-                    group = (
-                        str(variant["event_key"]), str(variant["payload_hash"]),
-                        str(occurrence["target_profile"]),
-                    )
-                    target_variant_id = group_variant_ids[group]
-                    if target_variant_id == variant_id:
-                        continue
-                    conn.execute(
-                        """
-                        insert into event_occurrences(event_variant_id, source_id, source_file_id, scan_generation)
-                        values (?, ?, ?, ?)
-                        on conflict(event_variant_id, source_id, source_file_id)
-                        do update set scan_generation = excluded.scan_generation
-                        """,
-                        (
-                            target_variant_id, occurrence["source_id"], occurrence["source_file_id"],
-                            occurrence["scan_generation"],
-                        ),
-                    )
-                    conn.execute(
-                        "delete from event_occurrences where event_variant_id = ? and source_id = ? and source_file_id = ?",
-                        (variant_id, occurrence["source_id"], occurrence["source_file_id"]),
-                    )
-            obsolete_variant_ids = set(variants) - survivor_ids
-            for variant_id in sorted(obsolete_variant_ids):
-                conn.execute("delete from event_occurrences where event_variant_id = ?", (variant_id,))
-            for group, variant_id in group_variant_ids.items():
-                if variant_id in variants and variants[variant_id]["profile_key"] != group[2]:
-                    conn.execute(
-                        "update event_variants set profile_key = ? where event_variant_id = ?",
-                        (group[2], variant_id),
-                    )
-            if obsolete_variant_ids:
-                conn.executemany(
-                    "delete from event_variants where event_variant_id = ?",
-                    [(value,) for value in sorted(obsolete_variant_ids)],
-                )
+            if context_status:
+                if context_status["status"] != "already_proven":
+                    return context_status
+                revision = int(conn.execute(
+                    "select binding_revision from app_settings where id = 1"
+                ).fetchone()[0])
+                return {
+                    "status": "proven",
+                    "changed": False,
+                    "binding_revision": revision,
+                    "subtrees": len(relevant_subtrees),
+                }
 
-            # Rebuild canonical identities with the same survivor rule.
-            canonical_rows = [
-                dict(row) for row in conn.execute(
-                    "select * from canonical_events where host_key = ? and provider = 'codex'",
-                    (host_key,),
-                ).fetchall()
-            ]
-            desired = [
-                tuple(row) for row in conn.execute(
-                    """
-                    select distinct ev.event_key, ev.profile_key
-                    from event_variants ev join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
-                    where ev.host_key = ? and ev.provider = 'codex'
-                    """,
-                    (host_key,),
-                ).fetchall()
-            ]
-            existing_by_event: dict[str, list[dict]] = {}
-            for row in canonical_rows:
-                existing_by_event.setdefault(str(row["event_key"]), []).append(row)
-            used_canonical_ids: set[int] = set()
-            desired_profiles_by_event: dict[str, set[str]] = {}
-            for event_key, profile_key in desired:
-                desired_profiles_by_event.setdefault(str(event_key), set()).add(str(profile_key))
-            for event_key, profile_key in sorted(desired):
-                rows = existing_by_event.get(str(event_key), [])
-                row = next(
-                    (
-                        value for value in rows
-                        if int(value["canonical_event_id"]) not in used_canonical_ids
-                        and str(value["profile_key"]) == str(profile_key)
-                    ),
-                    None,
-                )
-                if row is None:
-                    has_reserved_survivor = any(
-                        int(value["canonical_event_id"]) not in used_canonical_ids
-                        and str(value["profile_key"]) in desired_profiles_by_event[str(event_key)]
-                        for value in rows
-                    )
-                    row = None if has_reserved_survivor else next(
-                        (
-                            value for value in rows
-                            if int(value["canonical_event_id"]) not in used_canonical_ids
-                        ),
-                        None,
-                    )
-                    if row is not None:
-                        conn.execute(
-                            "update canonical_events set profile_key = ? where canonical_event_id = ?",
-                            (profile_key, row["canonical_event_id"]),
-                        )
-                    else:
-                        conn.execute(
-                            "insert into canonical_events(host_key, profile_key, provider, event_key) values (?, ?, ?, ?)",
-                            (host_key, profile_key, "codex", event_key),
-                        )
-                        row = {
-                            "canonical_event_id": conn.execute("select last_insert_rowid()").fetchone()[0]
-                        }
-                used_canonical_ids.add(int(row["canonical_event_id"]))
-            stale_canonical_ids = [
-                int(row["canonical_event_id"])
-                for row in canonical_rows
-                if int(row["canonical_event_id"]) not in used_canonical_ids
-            ]
-            if stale_canonical_ids:
-                conn.executemany(
-                    "delete from canonical_events where canonical_event_id = ?",
-                    [(value,) for value in stale_canonical_ids],
-                )
-            conn.execute(
-                "delete from event_variants where host_key = ? and provider = 'codex'"
-                " and not exists (select 1 from event_occurrences where event_occurrences.event_variant_id = event_variants.event_variant_id)",
-                (host_key,),
-            )
+            plan = self._plan_codex_profile_rebinding(conn, candidate, source_files, host_key)
+            if plan["status"]:
+                return {
+                    key: value for key, value in plan.items()
+                    if key in {"status", "changed", "subtree_key", "event_variant_id"}
+                }
+
+            self._rebind_codex_variants(conn, plan, host_key)
+
+            self._rebuild_codex_canonical_events(conn, host_key)
 
             revision = int(conn.execute("select binding_revision from app_settings where id = 1").fetchone()[0])
             changed_bindings = any(
@@ -1545,14 +1628,14 @@ class Unibase:
                     "update app_settings set binding_revision = ?, updated_at = ? where id = 1",
                     (new_revision, now),
                 )
-            if dirty:
-                self.rebuild_active_events(dirty)
+            if plan["dirty"]:
+                self.rebuild_active_events(plan["dirty"])
             violations = conn.execute("pragma foreign_key_check").fetchall()
             if violations:
                 raise RuntimeError(f"Codex profile correction left {len(violations)} foreign key violations")
             return {
                 "status": "proven",
-                "changed": bool(dirty or changed_bindings),
+                "changed": bool(plan["dirty"] or changed_bindings),
                 "binding_revision": new_revision,
                 "subtrees": len(relevant_subtrees),
             }
@@ -1909,7 +1992,10 @@ class Unibase:
         with self.connect() as conn:
             rows = conn.execute("select source_file_id, relative_path from source_files where source_id = ?", (source_id,)).fetchall()
             for row in rows:
-                if row["relative_path"] not in seen:
+                # An incomplete inventory is not evidence that a committed
+                # file disappeared. This enforces §6 rule 3 at the storage
+                # boundary, even if a caller forgets to retain its old keys.
+                if complete and row["relative_path"] not in seen:
                     removed = True
                     dirty.update(
                         tuple(str(value) for value in event)
