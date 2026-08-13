@@ -334,7 +334,8 @@ This is our engineering choice, not a maintainer contract, and it exists to sati
 ### 15.3 Stage A — local profile correctness
 
 **`A1` — schema 12 layout and registry**
-Add `host_key` and `profile_key` (both `not null`) to `sources`, `logical_streams`, `event_variants`, `canonical_events` and `active_events`. Widen their unique constraints per §4. Add the `codex_subtrees` registry of §4. Add the sentinel constants: default Codex profile, Claude, OpenCode.
+Add `host_key` and `profile_key` (both `not null`) to `logical_streams`, `event_variants`, `canonical_events` and `active_events`, and `host_key` alone to `sources`. Widen their unique constraints per §4. Add the `codex_subtrees` registry of §4. Add the sentinel constants: default Codex profile, Claude, OpenCode.
+*Decided while writing `A1`:* `sources` takes **no** `profile_key`. §4 gives a source the identity `(host_key, provider, kind, relative_name)`, and one live Codex source legitimately carries files from more than one profile, so a `not null` `profile_key` there could only hold a value that is wrong for part of its own content. Profile attribution lives on the event and stream rows, which is where §4 puts it.
 *Trap:* a `unique(...)` table constraint builds an implicit index that SQLite **cannot** drop, so `sources`, `logical_streams`, `event_variants` and `canonical_events` need a full table rebuild — create, insert-select with explicit surrogate IDs, drop, rename. `active_events` has no such constraint, so `alter table ... add column` is enough there. `event_occurrences` and `source_files` gain nothing; they inherit through their parents (§4).
 *Files:* `unibase.py` (`MIGRATION_1`, `SCHEMA_VERSION`).
 

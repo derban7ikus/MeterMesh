@@ -16,9 +16,38 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode")
+
+# Identity dimensions of schema 12 (docs/multihost-handoff.md §3, §4).
+#
+# `host_key` names the machine an event was observed on. It holds LOCAL_HOST_KEY
+# for everything this process indexes itself; Stage B gives it other values.
+#
+# `profile_key` names the accounting and deduplication scope. For Codex it spans
+# both the `sessions` and the `archived_sessions` directory of one profile. For
+# Claude and OpenCode it is a provider-specific deterministic sentinel: those
+# providers have one profile, and a nullable column would silently stop
+# deduplicating them, because SQLite treats every NULL in a UNIQUE index as
+# distinct.
+LOCAL_HOST_KEY = "local"
+CODEX_DEFAULT_PROFILE_KEY = "codex:default"
+CLAUDE_PROFILE_KEY = "claude:default"
+OPENCODE_PROFILE_KEY = "opencode:default"
+DEFAULT_PROFILE_KEYS = {
+    "codex": CODEX_DEFAULT_PROFILE_KEY,
+    "claude": CLAUDE_PROFILE_KEY,
+    "opencode": OPENCODE_PROFILE_KEY,
+}
+
+# A Codex subtree binding is either a compatibility fallback carried over from
+# schema 11 or a mapping proven from a complete state_5.sqlite inventory. A
+# sentinel alone cannot tell the two apart, and the §6 lifecycle rules depend on
+# the difference.
+BINDING_FALLBACK_UNRESOLVED = "fallback_unresolved"
+BINDING_PROVEN = "proven"
+
 SOURCE_PRIORITIES = {"live": 1000, "normalized_backup": 500, "legacy_backup": 400}
 SNAPSHOT_FORMAT = "metermesh-provider-snapshot"
 MAX_SAFE_ERROR_LENGTH = 240
@@ -181,6 +210,7 @@ create table app_settings (
     legacy_preference_migrated integer not null default 0,
     non_working_weekdays text not null default '[5,6]',
     generation integer not null default 0,
+    binding_revision integer not null default 0,
     state text not null default 'ready',
     created_at text not null,
     updated_at text not null
@@ -200,6 +230,7 @@ create table known_models (
 
 create table sources (
     source_id text primary key,
+    host_key text not null,
     provider text not null check (provider in ('codex', 'claude', 'opencode')),
     kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
     root_path text not null,
@@ -220,7 +251,21 @@ create table sources (
     stable_inventory_count integer not null default 0,
     created_at text not null,
     updated_at text not null,
-    unique(provider, kind, relative_name)
+    unique(host_key, provider, kind, relative_name)
+);
+
+-- One physical `sessions` or `archived_sessions` directory maps to one Codex
+-- profile. `subtree_key` is the opaque namespace already stored inside
+-- `external:<subtree_key>:<file_key>` source-file keys. No discovered path is
+-- ever persisted here (§4).
+create table codex_subtrees (
+    host_key text not null,
+    subtree_key text not null,
+    profile_key text not null,
+    binding_status text not null check (binding_status in ('fallback_unresolved', 'proven')),
+    binding_revision integer not null default 0,
+    first_seen_at text not null,
+    primary key(host_key, subtree_key)
 );
 
 create table source_files (
@@ -252,12 +297,14 @@ create table content_blobs (
 
 create table logical_streams (
     stream_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
     provider text not null,
     stream_key text not null,
     model text,
     native_provider_id text,
     conflict_state text not null default 'clean',
-    unique(provider, stream_key)
+    unique(host_key, profile_key, provider, stream_key)
 );
 
 create table record_variants (
@@ -282,6 +329,8 @@ create table record_occurrences (
 
 create table event_variants (
     event_variant_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
     provider text not null,
     event_key text not null,
     stream_key text not null,
@@ -301,7 +350,7 @@ create table event_variants (
     failed integer not null default 0,
     payload_hash text not null,
     created_at text not null,
-    unique(provider, event_key, payload_hash)
+    unique(host_key, profile_key, provider, event_key, payload_hash)
 );
 
 create table event_occurrences (
@@ -314,11 +363,13 @@ create table event_occurrences (
 
 create table canonical_events (
     canonical_event_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
     provider text not null,
     event_key text not null,
     conflict_state text not null default 'clean',
     selected_variant_id integer references event_variants(event_variant_id),
-    unique(provider, event_key)
+    unique(host_key, profile_key, provider, event_key)
 );
 
 create index canonical_events_conflicts_provider
@@ -328,6 +379,8 @@ create table active_events (
     canonical_event_id integer primary key references canonical_events(canonical_event_id) on delete cascade,
     event_variant_id integer not null references event_variants(event_variant_id),
     generation integer not null,
+    host_key text not null,
+    profile_key text not null,
     provider text not null,
     event_key text not null,
     stream_key text not null,
