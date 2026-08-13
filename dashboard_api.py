@@ -1261,6 +1261,8 @@ def _usage_session_rows(
         """
         select distinct """ + local_day_sql + """ day,
                provider,
+               host_key,
+               profile_key,
                stream_key,
                model,
                coalesce(nullif(native_provider_id, ''), provider) native_provider_id
@@ -1587,21 +1589,25 @@ def load_unibase_usage(
         flush=True,
     )
 
-    total_sessions: set[tuple[str, str]] = set()
-    daily_sessions: dict[str, set[tuple[str, str]]] = {}
-    model_sessions: dict[str, set[tuple[str, str]]] = {}
-    model_day_sessions: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    provider_sessions: dict[str, set[str]] = {name: set() for name in ("codex", "claude", "opencode")}
+    total_sessions: set[tuple[str, str, str, str]] = set()
+    daily_sessions: dict[str, set[tuple[str, str, str, str]]] = {}
+    model_sessions: dict[str, set[tuple[str, str, str, str]]] = {}
+    model_day_sessions: dict[tuple[str, str], set[tuple[str, str, str, str]]] = {}
+    provider_sessions: dict[str, set[tuple[str, str, str]]] = {
+        name: set() for name in ("codex", "claude", "opencode")
+    }
     for row in session_rows:
         name = str(row["provider"])
-        session = (name, str(row["stream_key"]))
+        session = (
+            str(row["host_key"]), str(row["profile_key"]), name, str(row["stream_key"])
+        )
         model_key = str(row["model"]) if merge_models else f'{name}:{row["model"]}'
         day = str(row["day"])
         total_sessions.add(session)
         daily_sessions.setdefault(day, set()).add(session)
         model_sessions.setdefault(model_key, set()).add(session)
         model_day_sessions.setdefault((model_key, day), set()).add(session)
-        provider_sessions[name].add(str(row["stream_key"]))
+        provider_sessions[name].add((str(row["host_key"]), str(row["profile_key"]), str(row["stream_key"])))
 
     daily_map: dict[str, dict] = {}
     model_map: dict[str, dict] = {}

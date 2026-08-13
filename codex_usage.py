@@ -295,6 +295,19 @@ def import_codex_source(
     )
     backup_models = {path.name: model for path, model in state_rollouts.items()} if not is_live else {}
 
+    # A complete inventory is only a candidate until the relational
+    # correction proves it against the registry. Incomplete discovery leaves
+    # already-proven bindings and the active projection untouched.
+    bindings = unibase.codex_subtree_bindings()
+    if is_live:
+        candidate, candidate_complete = state_profile_map(
+            state_path or root / "state_5.sqlite", root.resolve()
+        )
+        state_inventory_complete = state_inventory_complete and candidate_complete
+        if candidate_complete:
+            unibase.apply_codex_profile_bindings(candidate)
+        bindings = unibase.codex_subtree_bindings()
+
     # Every entry carries the profile the rollout is accounted to. Rollouts
     # globbed under the configured root are the default profile by definition
     # (§5). A5 derives the profile of an external subtree; until then every
@@ -322,7 +335,8 @@ def import_codex_source(
         if not resolved.is_file():
             state_inventory_complete = False
             continue
-        inventory.append((resolved, external_key, CODEX_DEFAULT_PROFILE_KEY))
+        profile_key = str(bindings.get(root_key, {}).get("profile_key") or CODEX_DEFAULT_PROFILE_KEY)
+        inventory.append((resolved, external_key, profile_key))
 
     if require_state_inventory and not state_inventory_complete:
         raise RuntimeError("Codex state inventory is unavailable or incomplete")
@@ -428,6 +442,7 @@ def import_codex_source(
             )
         if non_destructive:
             seen_paths.extend(key for key in unibase.source_file_keys(source_id) if key not in seen_paths)
+        unibase.ensure_codex_subtree_fallbacks(source_id)
         unibase.reconcile_source_files(
             source_id,
             scan_generation,
