@@ -1257,6 +1257,57 @@ class Unibase:
             row = conn.execute("select * from hosts where host_key = ?", (host_key,)).fetchone()
         return dict(row)
 
+    def forget_host(self, host_key: str) -> None:
+        """Delete one remote host, its retained index, and its registry rows.
+
+        Disconnect deliberately leaves the host's sources and active projection
+        in place. Forget is the explicit destructive boundary: the host's
+        source provenance and materialized events are removed atomically, while
+        data belonging to other hosts is retained.
+        """
+        host_key = validate_host_key(host_key)
+        if host_key == LOCAL_HOST_KEY:
+            raise ValueError("The local host cannot be forgotten")
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            if self.active_operation():
+                raise OperationConflict("A Unibase operation is already running")
+            conn.execute("begin immediate")
+            if conn.execute("select 1 from hosts where host_key = ?", (host_key,)).fetchone() is None:
+                raise ValueError("Unknown host")
+            now = utc_now()
+            conn.execute(
+                "update app_settings set lifecycle_epoch = lifecycle_epoch + 1, updated_at = ? where id = 1",
+                (now,),
+            )
+            # Source deletion cascades source_files, event_occurrences and
+            # record_occurrences. Clear projection/canonical rows first so the
+            # selected-variant foreign key cannot point at a deleted variant.
+            conn.execute("delete from active_events where host_key = ?", (host_key,))
+            conn.execute(
+                "delete from diagnostic_events where source_id in (select source_id from sources where host_key = ?)",
+                (host_key,),
+            )
+            conn.execute("delete from sources where host_key = ?", (host_key,))
+            conn.execute("delete from codex_subtrees where host_key = ?", (host_key,))
+            conn.execute("delete from canonical_events where host_key = ?", (host_key,))
+            conn.execute("delete from event_variants where host_key = ?", (host_key,))
+            conn.execute("delete from logical_streams where host_key = ?", (host_key,))
+            conn.execute(
+                "delete from record_occurrences where source_file_id not in (select source_file_id from source_files)"
+            )
+            conn.execute(
+                "delete from record_variants where not exists (select 1 from record_occurrences where record_occurrences.record_variant_id = record_variants.record_variant_id)"
+            )
+            conn.execute(
+                "delete from logical_streams where not exists (select 1 from record_variants where record_variants.stream_id = logical_streams.stream_id)"
+            )
+            conn.execute(
+                "delete from content_blobs where not exists (select 1 from source_files where source_files.content_hash = content_blobs.sha256 and source_files.size = content_blobs.size)"
+            )
+            conn.execute("delete from hosts where host_key = ?", (host_key,))
+            conn.execute("update app_settings set generation = generation + 1, updated_at = ? where id = 1", (now,))
+            conn.commit()
+
     def update_settings(
         self,
         revision: int,

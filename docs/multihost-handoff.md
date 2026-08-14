@@ -609,22 +609,56 @@ The mount goes in an **optional profile or a test-only override**. Never in the 
 ### 15.6 PR 2 — remote lifecycle
 
 #### Task P2-1: Host registry API and owner-only connection config
-- [ ] Keep credentials out of the API process.
+- [X] Keep credentials out of the API process.
+
+`GET /api/hosts` and `GET /api/hosts/<host-key>` expose only the host registry,
+index counts, and sanitized remote state. The API can create/rename hosts and
+queue refresh, Disconnect, and confirmed Forget actions, but it never reads
+the owner-only SSH/rsync configuration. `remote_worker.py configure` writes
+that configuration with mode `0600`; credential fields are rejected rather
+than persisted.
 
 #### Task P2-2: Immutable generation/manifest protocol
-- [ ] Implement the §11 validator, atomic publication, `current` pointer, and retained previous generation.
+- [X] Implement the §11 validator, atomic publication, `current` pointer, and retained previous generation.
+
+`remote_lifecycle.py` validates relative paths, provider namespaces, hashes,
+sizes, models, symlinks, and undeclared files before publication. Each host
+syncs into `.staging`, publishes an immutable generation, atomically updates
+`current`, and leaves the prior generation addressable when a later import
+fails.
 
 #### Task P2-3: Per-host refresh state machine
-- [ ] Add bounded concurrency and the serialized import funnel from §9 items 2–5.
+- [X] Add bounded concurrency and the serialized import funnel from §9 items 2–5.
+
+Remote state persists `configured → syncing → published → importing → ready`
+or `error` transitions. A bounded worker pool overlaps local work and remote
+syncs; a process-safe per-host lock serializes refresh/lifecycle decisions and
+a single import lock funnels published generations into host-scoped Unibase
+imports.
 
 #### Task P2-4: Disconnect, retained replica, and Forget
-- [ ] Keep the last successful replica on Disconnect (§8).
+- [X] Keep the last successful replica on Disconnect (§8).
+
+Disconnect advances that host's lifecycle boundary, stops subsequent queued
+refreshes, and retains both the indexed history and the last replica. Forget
+is the explicit destructive action: it removes the host-scoped Unibase rows,
+owner configuration, lifecycle state, and retained replica after the API's
+`FORGET HOST` confirmation.
 
 #### Task P2-5: Native SSH + rsync adapter
-- [ ] Add a fake transport and failure tests.
+- [X] Add a fake transport and failure tests.
+
+`SshRsyncTransport` runs the source-host exporter over non-interactive SSH and
+fetches only the staged generation with rsync. The focused lifecycle suite
+covers fake transport success, import failure rollback, manifest tampering,
+symlink/traversal rejection, and owner-only configuration.
 
 #### Task P2-6: OpenCode source-host snapshot
-- [ ] Snapshot with `VACUUM INTO`; reject copying `opencode.db` plus `-wal` (§11).
+- [X] Snapshot with the SQLite backup API; reject copying `opencode.db` plus `-wal` (§11).
+
+`snapshot_opencode_database` opens the source read-only, uses SQLite's backup
+API to create one integrity-checked standalone database, and removes WAL/SHM
+sidecars from the transferred snapshot.
 
 ### 15.7 PR 3 — Docker sidecar
 

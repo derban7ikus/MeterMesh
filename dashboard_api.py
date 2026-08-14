@@ -12,6 +12,8 @@ import ipaddress
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -30,6 +32,7 @@ from codex_usage import import_codex_source
 from codex_usage import scan_rollout_deduplicated_usage as scan_codex_rollout
 from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
+from remote_lifecycle import DEFAULT_STATE_FILE, RemoteStateStore
 from unibase import (
     OPERATION_LOCKS,
     ALL_HOST_KEY,
@@ -2260,7 +2263,41 @@ def settings_payload(unibase_path: Path) -> dict:
             "fresh_at": unibase_freshness(database),
             "current_operation": database.active_operation(),
         },
+        "remote_hosts": remote_host_states(unibase_path),
     }
+
+
+def remote_host_states(unibase_path: Path) -> list[dict]:
+    """Expose lifecycle state only; connection config stays owner-managed."""
+    states = RemoteStateStore(unibase_path.parent / DEFAULT_STATE_FILE).all()
+    return [
+        {
+            "host_key": host_key,
+            "status": str(value.get("status") or "disconnected"),
+            "generation_id": value.get("generation_id"),
+            "last_successful_generation": value.get("last_successful_generation"),
+            "warning": value.get("warning"),
+            "error": value.get("error"),
+            "updated_at": value.get("updated_at"),
+        }
+        for host_key, value in sorted(states.items())
+    ]
+
+
+def schedule_remote_worker(unibase_path: Path, action: str, host_key: str | None = None) -> None:
+    """Start the owner-side worker without loading connection config here."""
+    command = [sys.executable, "-m", "remote_worker", "--db", str(unibase_path.resolve()), action]
+    if host_key is not None:
+        command.extend(["--host-key", validate_host_key(host_key)])
+    subprocess.Popen(
+        command,
+        cwd=Path(__file__).resolve().parent,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
 
 
 def import_registered_source(
@@ -3239,6 +3276,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/settings":
                 self.serve_settings()
                 return
+            if parsed.path == "/api/hosts" or parsed.path.startswith("/api/hosts/"):
+                self.serve_hosts(parsed.path)
+                return
             if parsed.path == "/api/unibase/status":
                 self.serve_unibase_status(parsed.query)
                 return
@@ -3270,6 +3310,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/unibase/resync":
                 self.resync_unibase_request()
+                return
+            if parsed.path == "/api/hosts":
+                self.create_host_request()
+                return
+            if parsed.path.startswith("/api/hosts/"):
+                self.host_lifecycle_request(parsed.path)
                 return
             self.send_error(404)
         finally:
@@ -3512,6 +3558,107 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             print(f"[MeterMesh timing] settings failed: {exc.__class__.__name__}: {exc}", flush=True)
             self.send_json(503, {"error": "Could not load MeterMesh settings."})
+
+    def serve_hosts(self, path: str) -> None:
+        if not self.unibase_path:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        database = Unibase(self.unibase_path, migrate=False)
+        hosts = database.hosts()
+        if path != "/api/hosts":
+            host_key = path.removeprefix("/api/hosts/").strip("/")
+            try:
+                host_key = validate_host_key(host_key)
+            except ValueError:
+                self.send_json(400, {"error": "Invalid host key."})
+                return
+            hosts = [row for row in hosts if str(row["host_key"]) == host_key]
+            if not hosts:
+                self.send_json(404, {"error": "Unknown host."})
+                return
+        states = {row["host_key"]: row for row in remote_host_states(self.unibase_path)}
+        payload = []
+        for row in hosts:
+            item = {
+                "host_key": row["host_key"],
+                "label": row["display_name"],
+                "is_local": bool(row["is_local"]),
+                "source_count": int(row["source_count"]),
+                "enabled_source_count": int(row["enabled_source_count"]),
+                "stale_source_count": int(row["stale_source_count"]),
+                "active_event_count": int(row["active_event_count"]),
+                "last_successful_scan": row["last_successful_scan"],
+                "connection_config": "owner-managed",
+            }
+            if not item["is_local"]:
+                item["remote"] = states.get(str(row["host_key"]), {
+                    "host_key": row["host_key"],
+                    "status": "disconnected",
+                    "generation_id": None,
+                    "last_successful_generation": None,
+                    "warning": None,
+                    "error": None,
+                    "updated_at": None,
+                })
+            payload.append(item)
+        self.send_json(200, {"hosts": payload})
+
+    def create_host_request(self) -> None:
+        if not self.unibase_path:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        try:
+            payload = self.read_json_body()
+            if (
+                not isinstance(payload, dict)
+                or set(payload) - {"host_key", "display_name"}
+                or not isinstance(payload.get("display_name"), str)
+            ):
+                raise ValueError("Host registry accepts display name only; connection config is owner-managed")
+            database = Unibase(self.unibase_path)
+            host = database.create_host(payload["display_name"], payload.get("host_key"))
+            self.send_json(201, {"host": host, "connection_config": "owner-managed"})
+        except (ValueError, json.JSONDecodeError) as exc:
+            self.send_json(400, {"error": str(exc)})
+        except Exception:
+            self.send_json(503, {"error": "Could not create host."})
+
+    def host_lifecycle_request(self, path: str) -> None:
+        if not self.unibase_path:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        parts = [part for part in path.split("/") if part]
+        if len(parts) != 4 or parts[:2] != ["api", "hosts"]:
+            self.send_json(404, {"error": "Unknown host action."})
+            return
+        host_key, action = parts[2], parts[3]
+        try:
+            host_key = validate_host_key(host_key)
+            database = Unibase(self.unibase_path, migrate=False)
+            if host_key == LOCAL_HOST_KEY or not any(row["host_key"] == host_key for row in database.hosts()):
+                raise ValueError("Unknown remote host")
+            payload = self.read_json_body()
+            if not isinstance(payload, dict):
+                raise ValueError("Host action payload must be an object")
+            if action == "rename":
+                if set(payload) != {"display_name"} or not isinstance(payload["display_name"], str):
+                    raise ValueError("Invalid host rename payload")
+                self.send_json(200, {"host": database.rename_host(host_key, payload["display_name"])})
+                return
+            if action == "forget":
+                if payload != {"confirmation": "FORGET HOST"}:
+                    raise ValueError("Forget requires confirmation")
+            elif payload:
+                raise ValueError("Invalid host action payload")
+            if action not in {"refresh", "disconnect", "forget"}:
+                self.send_json(404, {"error": "Unknown host action."})
+                return
+            schedule_remote_worker(self.unibase_path, action, host_key)
+            self.send_json(202, {"host_key": host_key, "action": action, "state": "queued"})
+        except (ValueError, json.JSONDecodeError) as exc:
+            self.send_json(400, {"error": str(exc)})
+        except Exception:
+            self.send_json(503, {"error": "Could not schedule host action."})
 
     def apply_settings_request(self) -> None:
         if not self.unibase_path:
