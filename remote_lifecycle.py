@@ -52,11 +52,16 @@ CURRENT_FILE = "current"
 DEFAULT_REPLICA_DIRECTORY = "replicas"
 DEFAULT_CONNECTION_FILE = "remote-connections.json"
 DEFAULT_STATE_FILE = "remote-state.json"
+DEFAULT_REMOTE_KEY_DIRECTORY = "remote-keys"
+DEFAULT_REMOTE_KNOWN_HOSTS_FILE = "remote-known_hosts"
+DEFAULT_SIDECAR_USER = "root"
+DEFAULT_SIDECAR_PORT = 2222
 GENERATION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
 COMPONENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/# @-]{0,199}$")
 USER_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+PUBLIC_KEY_PATTERN = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,3}(?: [^\r\n]*)?$")
 REMOTE_PATH_PATTERN = re.compile(r"^[^\x00\r\n]{1,2048}$")
 FORBIDDEN_CONFIG_KEYS = {
     "password",
@@ -78,6 +83,7 @@ ALLOWED_CONFIG_KEYS = {
     "remote_opencode_db",
     "remote_work_dir",
     "export_command",
+    "sidecar",
 }
 
 
@@ -356,6 +362,178 @@ def _atomic_write(path: Path, content: str, *, mode: int | None = None) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _owner_only_path(path: Path | str, label: str) -> Path:
+    """Resolve an owner-controlled path without following a final symlink."""
+    value = Path(path).expanduser()
+    if value.is_symlink():
+        raise ConnectionConfigError(f"{label} must not be a symlink")
+    if value.exists() and not value.is_file():
+        raise ConnectionConfigError(f"{label} must be a file")
+    return value
+
+
+def _check_owner_file_mode(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ConnectionConfigError(f"{label} must not be a symlink")
+    if path.exists() and path.stat().st_mode & 0o077:
+        raise ConnectionConfigError(f"{label} must be owner-only")
+
+
+def _run_enrollment_command(command: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess:
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ConnectionConfigError("SSH enrollment command is unavailable") from exc
+    if result.returncode != 0:
+        raise ConnectionConfigError("SSH enrollment command failed")
+    return result
+
+
+def _public_key_line(path: Path) -> str:
+    try:
+        lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except OSError as exc:
+        raise ConnectionConfigError("Generated public key is unreadable") from exc
+    if len(lines) != 1 or not PUBLIC_KEY_PATTERN.fullmatch(lines[0]):
+        raise ConnectionConfigError("Generated public key is invalid")
+    return lines[0]
+
+
+def generate_remote_identity_key(host_key: str, key_path: Path | str) -> dict[str, str]:
+    """Create one owner-only Ed25519 client key for a remote host.
+
+    Existing keys are never replaced. The private key stays in the owner's
+    filesystem; only the public key is returned so it can be installed in a
+    sidecar's read-only authorized-keys mount.
+    """
+    host_key = validate_host_key(host_key)
+    private_path = _owner_only_path(key_path, "Identity file")
+    public_path = Path(f"{private_path}.pub")
+    if public_path.is_symlink():
+        raise ConnectionConfigError("Identity public key must not be a symlink")
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(private_path.parent, 0o700)
+    except OSError:
+        pass
+    if private_path.exists():
+        _check_owner_file_mode(private_path, "Identity file")
+        if not public_path.is_file():
+            raise ConnectionConfigError("Identity public key is missing")
+    else:
+        _run_enrollment_command([
+            "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"metermesh:{host_key}",
+            "-f", str(private_path),
+        ])
+    try:
+        os.chmod(private_path, 0o600)
+        os.chmod(public_path, 0o644)
+    except OSError:
+        pass
+    return {
+        "identity_file": str(private_path),
+        "public_key_file": str(public_path),
+        "public_key": _public_key_line(public_path),
+    }
+
+
+def enroll_known_host(
+    address: str,
+    port: int,
+    known_hosts_file: Path | str,
+    *,
+    accept_new_host_key: bool = False,
+) -> dict[str, str]:
+    """Enroll a sidecar host key into an owner-only known-hosts file.
+
+    Enrollment is explicit because ssh-keyscan establishes transport
+    reachability, not cryptographic identity. Operators should verify the
+    printed fingerprint out of band before passing ``accept_new_host_key``.
+    Subsequent runs reject a changed key instead of replacing it.
+    """
+    address = str(address or "").strip()
+    try:
+        port = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ConnectionConfigError("Connection port is invalid") from exc
+    if not address or any(char.isspace() for char in address) or "/" in address or not 1 <= port <= 65535:
+        raise ConnectionConfigError("Connection address is invalid")
+    if not accept_new_host_key:
+        raise ConnectionConfigError("Known-host enrollment requires --accept-new-host-key")
+    path = _owner_only_path(known_hosts_file, "Known-hosts file")
+    _check_owner_file_mode(path, "Known-hosts file")
+    result = _run_enrollment_command([
+        "ssh-keyscan", "-T", "10", "-p", str(port), "-t", "ed25519", address,
+    ])
+    scanned = [line.strip() for line in result.stdout.splitlines() if line.strip() and not line.startswith("#")]
+    if not scanned:
+        raise ConnectionConfigError("SSH host did not provide an Ed25519 host key")
+    host_token = address if port == 22 else f"[{address}]:{port}"
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    existing_lines = [line for line in existing.splitlines() if line.strip()]
+    for line in scanned:
+        fields = line.split()
+        if len(fields) < 3 or fields[1] != "ssh-ed25519":
+            raise ConnectionConfigError("SSH host key scan returned an invalid key")
+        key_blob = fields[2]
+        same_host = [item.split() for item in existing_lines if item.split() and item.split()[0] == host_token]
+        if same_host and all(len(item) >= 3 and item[1] == "ssh-ed25519" and item[2] == key_blob for item in same_host):
+            continue
+        if same_host:
+            raise ConnectionConfigError("SSH host key changed; refusing to replace known host")
+        existing_lines.append(line)
+    _atomic_write(path, "\n".join(existing_lines) + "\n", mode=0o600)
+    return {"known_hosts_file": str(path), "host": host_token, "host_key": scanned[0]}
+
+
+def enroll_authorized_key(public_key: str, authorized_keys_file: Path | str) -> dict[str, str]:
+    """Install an owner-generated public key in a sidecar key file."""
+    if not PUBLIC_KEY_PATTERN.fullmatch(public_key.strip()):
+        raise ConnectionConfigError("Public key is invalid")
+    path = _owner_only_path(authorized_keys_file, "Authorized-keys file")
+    _check_owner_file_mode(path, "Authorized-keys file")
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    blob = public_key.split()[1]
+    def key_blob(line: str) -> str | None:
+        fields = line.split()
+        try:
+            key_type = fields.index("ssh-ed25519")
+        except ValueError:
+            return None
+        return fields[key_type + 1] if key_type + 1 < len(fields) else None
+
+    if not any(key_blob(line) == blob for line in existing.splitlines()):
+        restricted = f"no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty {public_key.strip()}"
+        content = existing.rstrip("\n")
+        content = f"{content}\n{restricted}" if content else restricted
+        _atomic_write(path, content + "\n", mode=0o600)
+    return {"authorized_keys_file": str(path), "public_key": public_key.strip()}
+
+
+def enroll_sidecar(
+    *,
+    host_key: str,
+    address: str,
+    port: int = DEFAULT_SIDECAR_PORT,
+    user: str = DEFAULT_SIDECAR_USER,
+    key_path: Path | str,
+    known_hosts_file: Path | str,
+    authorized_keys_file: Path | str | None = None,
+    accept_new_host_key: bool = False,
+) -> dict[str, str]:
+    """Generate a client key and enroll the matching sidecar host key."""
+    config = validate_connection_config({"address": address, "user": user, "port": port})
+    identity = generate_remote_identity_key(host_key, key_path)
+    known = enroll_known_host(
+        config["address"], config["port"], known_hosts_file,
+        accept_new_host_key=accept_new_host_key,
+    )
+    authorized: dict[str, str] = {}
+    if authorized_keys_file is not None:
+        authorized = enroll_authorized_key(identity["public_key"], authorized_keys_file)
+    return {**identity, **known, **authorized, "host_key": validate_host_key(host_key), "user": config["user"], "port": str(config["port"])}
+
+
 @contextlib.contextmanager
 def _owner_file_lock(path: Path):
     """Serialize JSON read-modify-write operations across worker processes."""
@@ -553,6 +731,8 @@ def validate_connection_config(config: object) -> dict:
         if not isinstance(command, list) or not command or not all(isinstance(item, str) and item for item in command):
             raise ConnectionConfigError("Connection export_command is invalid")
         normalized["export_command"] = list(command)
+    if "sidecar" in normalized and not isinstance(normalized["sidecar"], bool):
+        raise ConnectionConfigError("Connection sidecar flag is invalid")
     return normalized
 
 
@@ -767,10 +947,13 @@ class SshRsyncTransport:
         try:
             self._run(ssh)
             rsync_ssh = shlex.join(["ssh", *self._ssh_options(config)])
-            rsync = [
-                "rsync", "-a", "--delete", "--protect-args", "-e", rsync_ssh,
+            rsync = ["rsync", "-a", "--delete"]
+            if not config.get("sidecar"):
+                rsync.append("--protect-args")
+            rsync.extend([
+                "-e", rsync_ssh,
                 f"{target}:{remote_candidate.rstrip('/')}/", str(candidate) + "/",
-            ]
+            ])
             self._run(rsync)
             if not (candidate / MANIFEST_FILE).is_file():
                 raise TransportError("Remote transport returned no manifest")
