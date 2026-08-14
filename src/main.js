@@ -2,6 +2,7 @@ import "./styles.css";
 import { compactNumber, formatDuration } from "./format.js";
 import { activityMaxSeconds, activityTicks, chartBarSizing, chartHeightPercent } from "./chart-scale.js";
 import { chartColorMap, modelColorForSlot } from "./chart-colors.js";
+import { hostOptions, normalizeHost } from "./host-state.js";
 import { normalizeProvider, providerOptions } from "./provider-state.js";
 import { paginateRows, truncateModelName, USAGE_TABLE_PAGE_SIZE } from "./usage-table.js";
 import {
@@ -94,6 +95,7 @@ const providerLogoPaths = {
 
 const initialState = readUrlState();
 let activeProvider = initialState.provider;
+let activeHost = initialState.host;
 let activeRange = initialState.range;
 let customRangePending = false;
 let customRangeOpen = false;
@@ -246,7 +248,7 @@ function resetUsageTablePages() {
 }
 
 function usageTableScopeKey(data) {
-  return [data.provider, data.range, data.range_start || "", data.range_end || "", data.merge_models_across_providers ? "merged" : "split"].join(":");
+  return [data.host || "all", data.provider, data.range, data.range_start || "", data.range_end || "", data.merge_models_across_providers ? "merged" : "split"].join(":");
 }
 
 function modelDisplayName(data, row) {
@@ -346,6 +348,7 @@ function readUrlState() {
   const selectedPageSize = Number.parseInt(params.get("page_size") || "25", 10);
   return {
     provider: normalizeProvider(provider),
+    host: normalizeHost(params.get("host")),
     range: rangeOptions.some((option) => option.value === range) ? range : "all",
     start: params.get("start") || "",
     end: params.get("end") || "",
@@ -376,6 +379,7 @@ function escapeHtml(value) {
 function buildQuery(rangeName, includeDiagnostics = false) {
   const params = new URLSearchParams();
   params.set("provider", activeProvider);
+  params.set("host", activeHost);
   params.set("range", rangeName);
   params.set("chart_range", activeChartRange);
   params.set("visualization", activeVisualization);
@@ -726,7 +730,7 @@ async function load(rangeName) {
     renderLoading();
     usageLoadTimer = window.setInterval(renderLoading, 1000);
   }
-  console.info("[MeterMesh timing] usage fetch started", { range: rangeName, provider: activeProvider });
+  console.info("[MeterMesh timing] usage fetch started", { range: rangeName, provider: activeProvider, host: activeHost });
   try {
     const response = await fetch(`/data.json?${query}`, { cache: "no-store", signal: controller.signal });
     if (!response.ok) throw new Error(`Usage API returned HTTP ${response.status}`);
@@ -796,7 +800,7 @@ function renderUsagePagination(kind, page, totalPages) {
 }
 
 function diagnosticsKey(data) {
-  return [data.provider || "all", data.range, data.range_start || "", data.range_end || "", data.ignore_auto_review ? "1" : "0"].join("|");
+  return [data.host || "all", data.provider || "all", data.range, data.range_start || "", data.range_end || "", data.ignore_auto_review ? "1" : "0"].join("|");
 }
 
 function invalidateRequests() {
@@ -1390,6 +1394,7 @@ function bindTableView(data) {
 function requestsParams(bucketStart = null, childPage = 1) {
   const params = new URLSearchParams();
   params.set("provider", activeProvider);
+  params.set("host", activeHost);
   params.set("range", activeRange);
   params.set("timezone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   params.set("group", requestGroup);
@@ -1695,7 +1700,8 @@ async function refreshSourceChanges() {
     if (!response.ok) throw new Error(`Source refresh returned HTTP ${response.status}`);
     while (true) {
       await new Promise((resolve) => window.setTimeout(resolve, 500));
-      const statusResponse = await fetch(`/api/unibase/status?provider=${encodeURIComponent(activeProvider)}`, { cache: "no-store" });
+      const statusParams = new URLSearchParams({ provider: activeProvider, host: activeHost });
+      const statusResponse = await fetch(`/api/unibase/status?${statusParams}`, { cache: "no-store" });
       if (!statusResponse.ok) throw new Error(`Sync status returned HTTP ${statusResponse.status}`);
       const status = await statusResponse.json();
       if (status.source_sync?.state === "running") continue;
@@ -1715,7 +1721,8 @@ function scheduleSourceSyncPoll(data) {
   const delay = data.sync?.state === "running" ? 1000 : 30000;
   sourceSyncPollTimer = window.setTimeout(async () => {
     try {
-      const response = await fetch(`/api/unibase/status?provider=${encodeURIComponent(activeProvider)}`, { cache: "no-store" });
+      const statusParams = new URLSearchParams({ provider: activeProvider, host: activeHost });
+      const response = await fetch(`/api/unibase/status?${statusParams}`, { cache: "no-store" });
       if (!response.ok) throw new Error(`Sync status returned HTTP ${response.status}`);
       const payload = await response.json();
       if (!currentData) return;
@@ -1753,7 +1760,7 @@ async function pollOperation(operationId) {
   operationPollTimer = null;
   let payload;
   try {
-    const params = new URLSearchParams({ operation_id: operationId, provider: activeProvider });
+    const params = new URLSearchParams({ operation_id: operationId, provider: activeProvider, host: activeHost });
     const response = await fetch(`/api/unibase/status?${params}`, { cache: "no-store" });
     if (!response.ok) throw new Error(`Operation status returned HTTP ${response.status}`);
     payload = await response.json();
@@ -1869,6 +1876,13 @@ function render(data) {
   currentData = data;
   const provider = data.provider || "all";
   const providerLabel = data.provider_label || providerOptions.find((option) => option.value === provider)?.label || "All";
+  const availableHosts = Array.isArray(data.hosts) ? data.hosts : [];
+  const hostChoices = hostOptions(availableHosts);
+  const host = normalizeHost(data.host || activeHost, availableHosts.length ? availableHosts : null);
+  const hostLabel = data.host_label
+    || hostChoices.find((option) => option.value === host)?.label
+    || (host === "all" ? "ALL HOSTS" : host);
+  activeHost = host;
   const totals = data.totals;
   const cacheShare = totals.total_with_cached_tokens > 0
     ? (totals.cached_input_tokens / totals.total_with_cached_tokens) * 100
@@ -1883,9 +1897,10 @@ function render(data) {
     : "Unibase not fully synced";
   const rangeSummary = customRangePending ? "Choose custom range" : describeRange(data);
   document.documentElement.dataset.provider = provider;
+  document.documentElement.dataset.host = host;
   document.documentElement.classList.toggle("custom-range-modal-open", customRangeOpen || chartCustomRangeOpen);
   document.documentElement.classList.toggle("settings-modal-open", settingsOpen);
-  document.title = `MeterMesh · ${providerLabel}`;
+  document.title = `MeterMesh · ${providerLabel}${host === "all" ? "" : ` · ${hostLabel}`}`;
 
   app.innerHTML = `
     <header class="app-header">
@@ -1895,6 +1910,7 @@ function render(data) {
             <span class="brand-mark">${icon("brand", "brand-mesh-logo")}</span>
             <h1>MeterMesh</h1>
             <span class="brand-scope">${escapeHtml(providerLabel)}</span>
+            ${host !== "all" ? `<span class="brand-host">${escapeHtml(hostLabel)}</span>` : ""}
           </div>
           <div class="brand-meta">
             <span class="freshness-line">${escapeHtml(freshnessLabel)}${indexingNote}${syncNote}<button class="source-refresh-trigger ${syncRunning ? "is-spinning" : ""}" id="source-refresh-trigger" type="button" aria-label="Check for source changes" title="Check for source changes" ${syncRunning ? "disabled" : ""}>${icon("refresh")}</button></span>
@@ -1907,6 +1923,11 @@ function render(data) {
           <nav class="segments provider-switch" aria-label="Usage provider">
             ${providerOptions.map((option) => `<button class="seg provider-option ${provider === option.value ? "active" : ""}" type="button" data-provider="${option.value}" aria-pressed="${provider === option.value}">${providerLogo(option.value, "provider-option-logo")}<span>${option.label}</span></button>`).join("")}
           </nav>
+          ${hostChoices.length > 1 ? `
+            <nav class="segments host-switch" aria-label="Usage host">
+              ${hostChoices.map((option) => `<button class="seg host-option ${host === option.value ? "active" : ""}" type="button" data-host="${escapeHtml(option.value)}" aria-pressed="${host === option.value}">${escapeHtml(option.label)}</button>`).join("")}
+            </nav>
+          ` : ""}
           <nav class="segments range-switch" aria-label="Range">
             ${rangeOptions.map((range) => `<button class="seg ${activeRange === range.value ? "active" : ""}" type="button" data-range="${range.value}" ${range.value === "custom" ? `id="custom-range-trigger" aria-haspopup="dialog" aria-expanded="${customRangeOpen}"` : ""}>${range.label}</button>`).join("")}
           </nav>
@@ -2020,6 +2041,20 @@ function render(data) {
       customRangeOpen = false;
       activeRange = data.range;
       activeProvider = button.dataset.provider;
+      activeTableView = "usage";
+      invalidateRequests();
+      expandedModels.clear();
+      syncUrl();
+      refresh();
+    });
+  });
+
+  document.querySelectorAll("button[data-host]").forEach((button) => {
+    button.addEventListener("click", () => {
+      customRangePending = false;
+      customRangeOpen = false;
+      activeRange = data.range;
+      activeHost = normalizeHost(button.dataset.host, availableHosts);
       activeTableView = "usage";
       invalidateRequests();
       expandedModels.clear();
@@ -2437,6 +2472,7 @@ async function refresh() {
     diagnosticsCache.delete(diagnosticsKey(data));
     diagnosticsErrors.delete(diagnosticsKey(data));
     activeProvider = data.provider || activeProvider;
+    activeHost = normalizeHost(data.host || activeHost, Array.isArray(data.hosts) ? data.hosts : null);
     activeRange = data.range || activeRange;
     activeChartRange = data.chart?.range || activeChartRange;
     customRangePending = false;
@@ -2452,6 +2488,7 @@ async function refresh() {
       chartEndDate = data.chart.range_end || chartEndDate;
     }
     saveActiveChartState();
+    syncUrl();
     render(data);
   } catch (error) {
     if (error.name === "AbortError") return;

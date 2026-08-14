@@ -58,11 +58,12 @@ class SqlUsageTests(unittest.TestCase):
         cost_kind="unavailable",
         semantics="exact",
         classification="usage_update",
+        profile_key=None,
     ):
         occurred_at = int(dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp())
         self.db.add_event(f"{provider}-live", None, {
             "provider": provider,
-            "profile_key": unibase.DEFAULT_PROFILE_KEYS[provider],
+            "profile_key": profile_key or unibase.DEFAULT_PROFILE_KEYS[provider],
             "event_key": event_key,
             "stream_key": stream_key,
             "timestamp_utc": timestamp,
@@ -202,6 +203,29 @@ class SqlUsageTests(unittest.TestCase):
             actual["diagnostics"]["summary"]["deduplicated_tokens"],
             actual["totals"]["total_with_cached_tokens"],
         )
+
+    def test_diagnostics_conflicts_do_not_cross_profile_join(self):
+        for profile, suffix, first, second in (
+            (unibase.CODEX_DEFAULT_PROFILE_KEY, "default", 1, 2),
+            ("codex-profile-other", "other", 3, 4),
+        ):
+            self.add_event(
+                "codex", "shared-collision", f"{suffix}-a", "2026-07-15T03:30:00Z", "gpt-5.5",
+                native_provider_id="openai", input_tokens=first, output_tokens=1,
+                profile_key=profile,
+            )
+            self.add_event(
+                "codex", "shared-collision", f"{suffix}-b", "2026-07-15T03:31:00Z", "gpt-5.5",
+                native_provider_id="openai", input_tokens=second, output_tokens=1,
+                profile_key=profile,
+            )
+        self.db.rebuild_active_events()
+
+        diagnostics = dashboard_api._diagnostics_from_unibase(self.db, "codex", [])
+
+        # One conflict per profile. Joining canonical rows by provider/event
+        # key would count each active profile row against both canonicals.
+        self.assertEqual(diagnostics["summary"]["conflicts"], 2)
 
     def test_dst_range_uses_exact_local_day_boundaries(self):
         self.add_event(

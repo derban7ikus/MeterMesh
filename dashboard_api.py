@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import html
@@ -31,20 +32,25 @@ from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
 from unibase import (
     OPERATION_LOCKS,
+    ALL_HOST_KEY,
     ClosingConnection,
+    LOCAL_HOST_KEY,
     OperationConflict,
     RevisionConflict,
     Unibase,
     load_non_working_weekdays,
+    maintenance_lock_key,
     normalize_non_working_weekdays,
     register_default_sources,
     resolve_unibase_path,
     sanitize_error,
+    validate_host_key,
 )
 
 
 DEFAULT_DB = Path.home() / ".codex" / "state_5.sqlite"
 PROVIDERS = {"all", "codex", "claude", "opencode"}
+HOST_SCOPE_ALL = ALL_HOST_KEY
 RANGES = {"all", "30d", "7d", "1d", "custom"}
 CHART_RANGES = {"all", "1y", "6m", "90d", "30d", "21d", "14d", "7d", "3d", "1d", "custom"}
 REQUEST_GROUPS = {"none", "1m", "15m", "30m", "1h", "6h", "12h", "24h"}
@@ -158,6 +164,19 @@ def day_from_iso_timestamp(value: str) -> str:
 
 def normalize_provider(provider: str | None) -> str:
     return provider if provider in PROVIDERS else "all"
+
+
+def normalize_host(host_key: str | None, known_hosts: set[str] | None = None) -> str:
+    value = str(host_key or HOST_SCOPE_ALL)
+    if value == HOST_SCOPE_ALL:
+        return HOST_SCOPE_ALL
+    try:
+        value = validate_host_key(value)
+    except ValueError:
+        return HOST_SCOPE_ALL
+    if known_hosts is not None and value not in known_hosts:
+        return HOST_SCOPE_ALL
+    return value
 
 
 def normalize_range(range_name: str | None) -> str:
@@ -1142,12 +1161,16 @@ def _usage_where(
     start_ts: int | None,
     end_ts: int | None,
     ignore_auto_review: bool,
+    host_key: str = HOST_SCOPE_ALL,
 ) -> tuple[str, list[object]]:
     clauses = ["model not in (select model from disabled_models)"]
     params: list[object] = []
     if provider != "all":
         clauses.append("provider = ?")
         params.append(provider)
+    if host_key != HOST_SCOPE_ALL:
+        clauses.append("host_key = ?")
+        params.append(host_key)
     if start_ts is not None:
         clauses.append("occurred_at >= ?")
         params.append(start_ts)
@@ -1194,8 +1217,9 @@ def _usage_time_bounds(
     start_ts: int | None,
     end_ts: int | None,
     ignore_auto_review: bool,
+    host_key: str = HOST_SCOPE_ALL,
 ) -> tuple[int | None, int | None]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, host_key)
     row = conn.execute(
         "select min(occurred_at) first_event, max(occurred_at) last_event from active_events" + where,
         params,
@@ -1212,8 +1236,9 @@ def _usage_group_rows(
     end_ts: int | None,
     ignore_auto_review: bool,
     local_day_sql: str,
+    host_key: str = HOST_SCOPE_ALL,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, host_key)
     rows = conn.execute(
         """
         select """ + local_day_sql + """ day,
@@ -1255,8 +1280,9 @@ def _usage_session_rows(
     end_ts: int | None,
     ignore_auto_review: bool,
     local_day_sql: str,
+    host_key: str = HOST_SCOPE_ALL,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, host_key)
     rows = conn.execute(
         """
         select distinct """ + local_day_sql + """ day,
@@ -1280,8 +1306,9 @@ def _chart_group_rows(
     end_ts: int | None,
     ignore_auto_review: bool,
     local_day_sql: str,
+    host_key: str = HOST_SCOPE_ALL,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, host_key)
     rows = conn.execute(
         """
         select """ + local_day_sql + """ day,
@@ -1307,9 +1334,10 @@ def _activity_timestamps(
     start_ts: int | None,
     end_ts: int | None,
     ignore_auto_review: bool,
+    host_key: str = HOST_SCOPE_ALL,
 ) -> list[int]:
     query_start = start_ts - ACTIVITY_IDLE_TIMEOUT_SECONDS if start_ts is not None else None
-    where, params = _usage_where(provider, query_start, end_ts, ignore_auto_review)
+    where, params = _usage_where(provider, query_start, end_ts, ignore_auto_review, host_key)
     return [
         int(row["occurred_at"])
         for row in conn.execute(
@@ -1326,8 +1354,9 @@ def _repriced_models(
     start_ts: int | None,
     end_ts: int | None,
     ignore_auto_review: bool,
+    host_key: str = HOST_SCOPE_ALL,
 ) -> list[str]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, host_key)
     cost_clause = "(cost_kind != 'recorded' or cost_usd is null)"
     where += (" and " if where else " where ") + cost_clause
     return [
@@ -1462,9 +1491,17 @@ def _chart_days_from_aggregate_rows(rows: list[dict], filters: dict[str, str | i
     }
 
 
-def _diagnostics_from_unibase(unibase: Unibase, provider: str, groups: list[dict]) -> dict:
+def _diagnostics_from_unibase(
+    unibase: Unibase,
+    provider: str,
+    groups: list[dict],
+    host_key: str = HOST_SCOPE_ALL,
+) -> dict:
     providers = ("codex", "claude", "opencode") if provider == "all" else (provider,)
-    source_rows = [row for row in unibase.sources() if row["provider"] in providers]
+    source_rows = [
+        row for row in unibase.sources(host_key=None if host_key == HOST_SCOPE_ALL else host_key)
+        if row["provider"] in providers
+    ]
     provider_breakdown = {}
     for name in providers:
         provider_groups = [row for row in groups if row["provider"] == name]
@@ -1482,12 +1519,13 @@ def _diagnostics_from_unibase(unibase: Unibase, provider: str, groups: list[dict
                 select count(*)
                 from canonical_events canonical
                 join active_events active
-                  on active.provider = canonical.provider and active.event_key = canonical.event_key
+                  on active.canonical_event_id = canonical.canonical_event_id
                 where canonical.conflict_state = 'conflict'
                   and active.model not in (select model from disabled_models)
                   and (? = 'all' or canonical.provider = ?)
+                  and (? = 'all' or canonical.host_key = ?)
                 """,
-                (provider, provider),
+                (provider, provider, host_key, host_key),
             ).fetchone()[0]
         )
     summary = {
@@ -1536,12 +1574,14 @@ def load_unibase_usage(
     chart_end_day: str | None = None,
     include_diagnostics: bool = False,
     provider: str = "all",
+    host: str = HOST_SCOPE_ALL,
     timezone_name: str = "UTC",
     workdays_only: bool = False,
 ) -> dict:
     started_at = time.perf_counter()
     provider = normalize_provider(provider)
     unibase = Unibase(unibase_path, migrate=False)
+    host = normalize_host(host, {str(row["host_key"]) for row in unibase.hosts()})
     settings = unibase.settings()
     merge_models = provider == "all" and bool(settings["merge_models_across_providers"])
     timezone = resolve_timezone(timezone_name)
@@ -1562,24 +1602,24 @@ def load_unibase_usage(
         conn.execute("begin")
         _register_local_day(conn, timezone)
         actual_start_ts, actual_end_ts = _usage_time_bounds(
-            conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review)
+            conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review), host
         )
         local_day_sql = _local_day_sql(timezone, actual_start_ts, actual_end_ts)
         raw_groups = _usage_group_rows(
-            conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql
+            conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql, host
         )
         session_rows = _usage_session_rows(
-            conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql
+            conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql, host
         )
         same_chart_range = (usage_start_ts, usage_end_ts) == (chart_start_ts, chart_end_ts)
         raw_chart_rows = raw_groups if same_chart_range else _chart_group_rows(
-            conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review), local_day_sql
+            conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review), local_day_sql, host
         )
         activity_timestamps = _activity_timestamps(
-            conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review)
+            conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review), host
         )
         repriced_models = _repriced_models(
-            conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review)
+            conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review), host
         )
         conn.commit()
     groups = [_price_usage_group(row, pricing, provider == "all" and not merge_models) for row in raw_groups]
@@ -1719,6 +1759,20 @@ def load_unibase_usage(
         favorite_model = favorite_model.split(" · ", 1)[-1]
     result = {
         "provider": provider,
+        "host": host,
+        "hosts": [
+            {
+                "host_key": row["host_key"],
+                "label": row["display_name"],
+                "is_local": bool(row["is_local"]),
+                "source_count": int(row["source_count"]),
+                "enabled_source_count": int(row["enabled_source_count"]),
+                "stale_source_count": int(row["stale_source_count"]),
+                "active_event_count": int(row["active_event_count"]),
+                "last_successful_scan": row["last_successful_scan"],
+            }
+            for row in unibase.hosts()
+        ],
         "provider_label": PROVIDER_LABELS[provider],
         "data_source": "Unibase",
         "supports_diagnostics": True,
@@ -1754,7 +1808,7 @@ def load_unibase_usage(
         "peak_day_tokens": peak["total_tokens"] if peak else 0,
     }
     if include_diagnostics:
-        result["diagnostics"] = _diagnostics_from_unibase(unibase, provider, groups)
+        result["diagnostics"] = _diagnostics_from_unibase(unibase, provider, groups, host)
     print(
         f"[MeterMesh timing] usage aggregation total: {(time.perf_counter() - started_at) * 1000:.0f} ms; "
         f"groups={len(groups)}; chart_groups={len(chart_rows)}",
@@ -1844,6 +1898,7 @@ def load_requests(
     unibase_path: Path,
     *,
     provider: str = "all",
+    host: str = HOST_SCOPE_ALL,
     range_name: str = "all",
     start_day: str | None = None,
     end_day: str | None = None,
@@ -1870,6 +1925,7 @@ def load_requests(
         raise ValueError("Bucket pagination requires grouping")
     timezone = resolve_timezone(timezone_name)
     unibase = Unibase(unibase_path, migrate=False)
+    host = normalize_host(host, {str(row["host_key"]) for row in unibase.hosts()})
     with unibase.connect(readonly=True) as conn:
         conn.execute("begin")
         settings = conn.execute("select generation from app_settings where id = 1").fetchone()
@@ -1887,6 +1943,9 @@ def load_requests(
         if provider != "all":
             clauses.append("provider = ?")
             params.append(provider)
+        if host != HOST_SCOPE_ALL:
+            clauses.append("host_key = ?")
+            params.append(host)
         if start_ts is not None:
             clauses.append("occurred_at >= ?")
             params.append(start_ts)
@@ -2045,6 +2104,7 @@ def load_requests(
             })
     result = {
         "provider": provider,
+        "host": host,
         "group": group,
         "timezone": getattr(timezone, "key", "UTC"),
         "page": page,
@@ -2071,13 +2131,20 @@ def display_path(path: Path) -> str:
         return path.name
 
 
-def unibase_freshness(database: Unibase, provider: str = "all") -> str | None:
+def unibase_freshness(
+    database: Unibase,
+    provider: str = "all",
+    host: str = HOST_SCOPE_ALL,
+) -> str | None:
     with database.connect(readonly=True) as conn:
         clauses = ["enabled = 1"]
         params: list[object] = []
         if provider != "all":
             clauses.append("provider = ?")
             params.append(provider)
+        if host != HOST_SCOPE_ALL:
+            clauses.append("host_key = ?")
+            params.append(host)
         row = conn.execute(
             """
             select count(*) enabled_count,
@@ -2110,6 +2177,8 @@ def source_parser_outdated(database: Unibase, source: dict) -> bool:
 def settings_payload(unibase_path: Path) -> dict:
     database = Unibase(unibase_path, migrate=False)
     settings = database.settings()
+    host_rows = database.hosts()
+    host_labels = {str(row["host_key"]): str(row["display_name"]) for row in host_rows}
     groups = {provider: [] for provider in ("codex", "claude", "opencode")}
     model_groups = {group: [] for group in ("gpt", "claude", "others")}
     with database.connect(readonly=True) as conn:
@@ -2133,6 +2202,8 @@ def settings_payload(unibase_path: Path) -> dict:
     for row in rows:
         groups[row["provider"]].append({
             "source_id": row["source_id"],
+            "host_key": row["host_key"],
+            "host_label": host_labels.get(str(row["host_key"]), str(row["host_key"])),
             "label": row["label"],
             "relative_name": row["relative_name"],
             "path": display_path(Path(row["root_path"])) if row["kind"] == "live" else row["relative_name"],
@@ -2159,9 +2230,23 @@ def settings_payload(unibase_path: Path) -> dict:
             "active_events": int(conn.execute("select count(*) from active_events").fetchone()[0]),
             "retained_variants": int(conn.execute("select count(*) from event_variants").fetchone()[0]),
             "sources": int(conn.execute("select count(*) from sources").fetchone()[0]),
+            "hosts": int(conn.execute("select count(*) from hosts").fetchone()[0]),
         }
     return {
         "revision": settings["revision"],
+        "hosts": [
+            {
+                "host_key": row["host_key"],
+                "label": row["display_name"],
+                "is_local": bool(row["is_local"]),
+                "source_count": int(row["source_count"]),
+                "enabled_source_count": int(row["enabled_source_count"]),
+                "stale_source_count": int(row["stale_source_count"]),
+                "active_event_count": int(row["active_event_count"]),
+                "last_successful_scan": row["last_successful_scan"],
+            }
+            for row in host_rows
+        ],
         "merge_models_across_providers": bool(settings["merge_models_across_providers"]),
         "non_working_weekdays": load_non_working_weekdays(settings["non_working_weekdays"]),
         "sources": groups,
@@ -2169,6 +2254,7 @@ def settings_payload(unibase_path: Path) -> dict:
         "unibase": {
             "path": display_path(unibase_path),
             "generation": settings["generation"],
+            "lifecycle_epoch": settings.get("lifecycle_epoch", 0),
             "state": settings["state"],
             "counts": counts,
             "fresh_at": unibase_freshness(database),
@@ -2185,14 +2271,22 @@ def import_registered_source(
     require_codex_state_inventory: bool = False,
     force_full_scan: bool = False,
     non_destructive: bool = False,
+    host_transaction: bool = False,
 ) -> None:
-    with OPERATION_LOCKS.acquire("maintenance"):
+    with OPERATION_LOCKS.acquire(maintenance_lock_key(database.path)):
         if database.settings()["state"] == "reset_empty":
             return
+        source_host_key = validate_host_key(source.get("host_key") or LOCAL_HOST_KEY)
+        use_local_provider_override = source_host_key == LOCAL_HOST_KEY
         try:
-            with database.source_transaction():
+            transaction = contextlib.nullcontext() if host_transaction else database.source_transaction()
+            with transaction:
                 if source["provider"] == "codex":
-                    state_path = codex_state_db if source["kind"] == "live" else None
+                    state_path = (
+                        codex_state_db
+                        if source["kind"] == "live" and use_local_provider_override
+                        else None
+                    )
                     import_codex_source(
                         database,
                         source,
@@ -2209,7 +2303,11 @@ def import_registered_source(
                         non_destructive=non_destructive,
                     )
                 else:
-                    override = opencode_live_db if source["kind"] == "live" else None
+                    override = (
+                        opencode_live_db
+                        if source["kind"] == "live" and use_local_provider_override
+                        else None
+                    )
                     import_opencode_source(
                         database,
                         source,
@@ -2218,8 +2316,88 @@ def import_registered_source(
                         non_destructive=non_destructive,
                     )
         except Exception as exc:
-            database.mark_source_error(str(source["source_id"]), exc)
+            if not host_transaction:
+                database.mark_source_error(str(source["source_id"]), exc)
             raise
+
+
+def _host_order_key(host_key: str) -> tuple[int, str]:
+    return (0 if host_key == "local" else 1, host_key)
+
+
+def import_host_sources(
+    database: Unibase,
+    host_key: str,
+    opencode_live_db: Path | None = None,
+    codex_state_db: Path | None = None,
+    *,
+    expected_lifecycle_epoch: int | None = None,
+    force_full_scan: bool = False,
+    non_destructive: bool = False,
+    require_codex_state_inventory: bool = False,
+) -> dict[str, object]:
+    """Import one host as an atomic, lifecycle-checked unit.
+
+    The source adapters still own provider parsing. This boundary owns host
+    ordering, the transaction spanning all of a host's sources, and the epoch
+    check that prevents queued work from overwriting a newer lifecycle choice.
+    """
+    with OPERATION_LOCKS.acquire(maintenance_lock_key(database.path)):
+        current_epoch = database.lifecycle_epoch()
+        if expected_lifecycle_epoch is not None and current_epoch != expected_lifecycle_epoch:
+            return {"host_key": host_key, "state": "stale", "lifecycle_epoch": current_epoch}
+        sources = [
+            source for source in database.sources(host_key=host_key)
+            if source["enabled"] and source["discovery_status"] not in {"incomplete", "ambiguous", "unavailable"}
+        ]
+        selected = []
+        for source in sources:
+            if (
+                not force_full_scan
+                and not source["stale"]
+                and source["kind"] != "live"
+                and source["discovery_status"] == "ready"
+                and source["last_successful_scan"]
+                and not source_parser_outdated(database, source)
+            ):
+                continue
+            selected.append((source, force_full_scan or bool(source["stale"])))
+        if not selected:
+            return {"host_key": host_key, "state": "idle", "lifecycle_epoch": current_epoch, "sources": 0}
+
+        failed_source = None
+        try:
+            with database.source_transaction():
+                for source, source_force_full_scan in selected:
+                    failed_source = source
+                    source_started_at = time.perf_counter()
+                    import_registered_source(
+                        database,
+                        source,
+                        opencode_live_db,
+                        codex_state_db,
+                        require_codex_state_inventory=require_codex_state_inventory and source["kind"] == "live",
+                        force_full_scan=source_force_full_scan,
+                        non_destructive=non_destructive,
+                        host_transaction=True,
+                    )
+                    print(
+                        f"[MeterMesh timing] source import {host_key}/{source['provider']}/{source['relative_name']}: "
+                        f"{(time.perf_counter() - source_started_at) * 1000:.0f} ms; status=ok",
+                        flush=True,
+                    )
+        except Exception as exc:
+            # The host transaction has rolled back at this point. Preserve the
+            # sanitized diagnostic without leaving a half-imported host.
+            if failed_source is not None:
+                database.mark_source_error(str(failed_source["source_id"]), exc)
+            raise
+        return {
+            "host_key": host_key,
+            "state": "succeeded",
+            "lifecycle_epoch": current_epoch,
+            "sources": len(selected),
+        }
 
 
 def refresh_enabled_sources(
@@ -2234,7 +2412,7 @@ def refresh_enabled_sources(
     started_at = time.perf_counter()
     database = Unibase(unibase_path)
     errors = []
-    with OPERATION_LOCKS.acquire("maintenance"):
+    with OPERATION_LOCKS.acquire(maintenance_lock_key(database.path)):
         if database.settings()["state"] == "reset_empty":
             raise OperationConflict("Unibase is empty; use Reset to rebuild it")
         if database.active_operation():
@@ -2252,43 +2430,33 @@ def refresh_enabled_sources(
             f"registered={len(sources)}",
             flush=True,
         )
-        for source in sources:
-            if not source["enabled"] or source["discovery_status"] in {"incomplete", "ambiguous", "unavailable"}:
-                continue
-            if (
-                not force_full_scan
-                and not source["stale"]
-                and source["kind"] != "live"
-                and source["discovery_status"] == "ready"
-                and source["last_successful_scan"]
-                and not source_parser_outdated(database, source)
-            ):
-                continue
-            source_force_full_scan = force_full_scan or bool(source["stale"])
-            source_started_at = time.perf_counter()
-            source_name = f'{source["provider"]}/{source["relative_name"]}'
-            try:
-                import_registered_source(
-                    database,
-                    source,
-                    opencode_live_db,
-                    codex_state_db,
-                    force_full_scan=source_force_full_scan,
-                )
-            except Exception as exc:  # noqa: BLE001
+        refresh_epoch = database.lifecycle_epoch()
+        hosts = sorted({str(source["host_key"]) for source in sources}, key=_host_order_key)
+    for host_key in hosts:
+        host_sources = [source for source in sources if str(source["host_key"]) == host_key]
+        providers = ",".join(sorted({str(source["provider"]) for source in host_sources}))
+        try:
+            result = import_host_sources(
+                database,
+                host_key,
+                opencode_live_db,
+                codex_state_db,
+                expected_lifecycle_epoch=refresh_epoch,
+                force_full_scan=force_full_scan,
+            )
+            if result["state"] == "stale":
                 print(
-                    f"[MeterMesh timing] source import {source_name}: "
-                    f"{(time.perf_counter() - source_started_at) * 1000:.0f} ms; "
-                    f"error={exc.__class__.__name__}: {exc}",
+                    f"[MeterMesh timing] host import skipped as stale: {host_key}; "
+                    f"epoch={result['lifecycle_epoch']}",
                     flush=True,
                 )
-                errors.append(f'{source["provider"]}: {sanitize_error(exc)}')
-                continue
+        except Exception as exc:  # noqa: BLE001
             print(
-                f"[MeterMesh timing] source import {source_name}: "
-                f"{(time.perf_counter() - source_started_at) * 1000:.0f} ms; status=ok",
+                f"[MeterMesh timing] host import {host_key}: "
+                f"error={exc.__class__.__name__}: {exc}",
                 flush=True,
             )
+            errors.append(f"{host_key} ({providers}): {sanitize_error(exc)}")
     print(
         f"[MeterMesh timing] source refresh total: {(time.perf_counter() - started_at) * 1000:.0f} ms",
         flush=True,
@@ -2441,32 +2609,80 @@ def _checkpoint_database(path: Path) -> None:
         conn.execute("pragma wal_checkpoint(truncate)")
 
 
+def _reindex_publication_epoch(database: Unibase) -> dict[str, object]:
+    """Capture every main-database epoch a staging backup must not overwrite."""
+    settings = database.settings()
+    digest = hashlib.sha256()
+    with database.connect(readonly=True) as conn:
+        for table, columns in (
+            (
+                "hosts",
+                "host_key, display_name, is_local, created_at, updated_at",
+            ),
+            (
+                "sources",
+                "source_id, host_key, provider, kind, root_path, relative_name, enabled, priority, "
+                "snapshot_id, snapshot_date, discovery_status, stale, error, inventory_signature, "
+                "stable_inventory_count, last_successful_generation, last_successful_scan, file_count, "
+                "event_count, updated_at",
+            ),
+            (
+                "source_files",
+                "source_file_id, source_id, relative_path, file_kind, size, mtime_ns, complete_offset, "
+                "content_hash, scan_generation, parser_version, schema_fingerprint, change_cursor",
+            ),
+            (
+                "codex_subtrees",
+                "host_key, subtree_key, profile_key, binding_status, binding_revision, first_seen_at",
+            ),
+            (
+                "content_blobs",
+                "blob_id, sha256, size, parsed_provider, parser_version, created_at",
+            ),
+        ):
+            digest.update(table.encode("utf-8"))
+            for row in conn.execute(f"select {columns} from {table} order by rowid"):
+                digest.update(json.dumps(tuple(row), separators=(",", ":"), default=str).encode("utf-8"))
+    return {
+        "revision": int(settings["revision"]),
+        "binding_revision": int(settings["binding_revision"]),
+        "lifecycle_epoch": int(settings.get("lifecycle_epoch", 0)),
+        "generation": int(settings["generation"]),
+        "source_epoch": digest.hexdigest(),
+    }
+
+
 def resync_worker(
     main_path: Path,
     operation_id: str,
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
+    expected_lifecycle_epoch: int | None = None,
 ) -> None:
     database = Unibase(main_path)
     errors = []
     try:
         if database.settings()["state"] == "reset_empty":
             raise RuntimeError("Cannot resync an empty Unibase; use Reset to rebuild it")
+        refresh_epoch = database.lifecycle_epoch()
+        if expected_lifecycle_epoch is not None and refresh_epoch != expected_lifecycle_epoch:
+            raise RuntimeError("Resync invalidated by a newer lifecycle decision")
         enabled_sources = [source for source in database.sources() if source["enabled"]]
-        total = len(enabled_sources)
+        hosts = sorted({str(source["host_key"]) for source in enabled_sources}, key=_host_order_key)
+        total = len(hosts)
         database.update_operation(operation_id, state="running", current=0, total=total)
-        for index, source in enumerate(enabled_sources, 1):
-            try:
-                import_registered_source(
-                    database,
-                    source,
-                    opencode_live_db,
-                    codex_state_db,
-                    force_full_scan=True,
-                    non_destructive=True,
-                )
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f'{source["provider"]}: {sanitize_error(exc)}')
+        for index, host_key in enumerate(hosts, 1):
+            result = import_host_sources(
+                database,
+                host_key,
+                opencode_live_db,
+                codex_state_db,
+                expected_lifecycle_epoch=refresh_epoch,
+                force_full_scan=True,
+                non_destructive=True,
+            )
+            if result["state"] == "stale":
+                raise RuntimeError("Resync invalidated by a newer lifecycle decision")
             database.update_operation(operation_id, state="running", current=index, total=total)
         if errors:
             raise RuntimeError("; ".join(errors))
@@ -2486,11 +2702,20 @@ def reset_worker(
     operation_id: str,
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
+    expected_lifecycle_epoch: int | None = None,
 ) -> None:
     main = Unibase(main_path)
     staging_path = main_path.with_name(f".{main_path.name}.{operation_id}.staging")
     try:
         main.update_operation(operation_id, state="running", current=0, total=0)
+        refresh_epoch = main.lifecycle_epoch()
+        if expected_lifecycle_epoch is not None and refresh_epoch != expected_lifecycle_epoch:
+            raise RuntimeError("Full reindex invalidated by a newer lifecycle decision")
+        # A staging database is a snapshot of both settings and the proven
+        # Codex profile registry.  Publication is valid only if neither epoch
+        # changed while the expensive reindex ran; otherwise a stale staging
+        # copy could erase a newer settings edit or profile correction.
+        staging_epochs = _reindex_publication_epoch(main)
         codex_live_requires_state = codex_state_db is not None
         if staging_path.exists():
             staging_path.unlink()
@@ -2501,30 +2726,50 @@ def reset_worker(
             finally:
                 destination.close()
         staging = Unibase(staging_path)
-        staging.reset(allow_active_operation=True)
+        # Retain occurrence-backed, proven external Codex history while the
+        # state inventory is unavailable.  The import path can then enforce
+        # monotonic bindings and rebuild the projection without treating the
+        # missing inventory as an empty host.
+        staging.reset(
+            allow_active_operation=True,
+            preserve_proven_codex=True,
+            advance_lifecycle_epoch=False,
+        )
         with staging.connect() as conn:
             conn.execute("update app_settings set state = 'ready' where id = 1")
         enabled_sources = [source for source in staging.sources() if source["enabled"]]
-        total = len(enabled_sources)
+        hosts = sorted({str(source["host_key"]) for source in enabled_sources}, key=_host_order_key)
+        total = len(hosts)
         main.update_operation(operation_id, state="running", current=0, total=total)
-        for index, source in enumerate(enabled_sources, 1):
-            import_registered_source(
+        staging_epoch = staging.lifecycle_epoch()
+        for index, host_key in enumerate(hosts, 1):
+            result = import_host_sources(
                 staging,
-                source,
+                host_key,
                 opencode_live_db,
                 codex_state_db,
+                expected_lifecycle_epoch=staging_epoch,
                 require_codex_state_inventory=codex_live_requires_state,
                 force_full_scan=True,
             )
+            if result["state"] == "stale":
+                raise RuntimeError("Full reindex invalidated by a newer lifecycle decision")
             main.update_operation(operation_id, state="running", current=index, total=total)
         if not staging.integrity_check():
             raise RuntimeError("Staging Unibase integrity check failed")
+        # Imports may rebuild only dirty identities.  A retained external
+        # projection has no newly parsed file to make it dirty, so the final
+        # full rebuild is required before publication.
+        staging.rebuild_active_events()
         generation = staging.settings()["generation"]
         staging.update_operation(
             operation_id, state="succeeded", current=total, total=total, generation=generation
         )
         _checkpoint_database(staging_path)
-        with OPERATION_LOCKS.acquire("maintenance"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(main.path)):
+            current_epochs = _reindex_publication_epoch(main)
+            if current_epochs != staging_epochs:
+                raise RuntimeError("Staging snapshot is stale; retry Full reindex")
             with sqlite3.connect(staging_path) as source_conn, sqlite3.connect(main_path) as destination:
                 source_conn.backup(destination)
         staging_path.unlink(missing_ok=True)
@@ -3051,6 +3296,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             today=today,
         )
         filters["provider"] = provider
+        filters["host"] = (
+            normalize_host(query.get("host", [HOST_SCOPE_ALL])[0])
+            if self.unibase_path else HOST_SCOPE_ALL
+        )
         filters["timezone"] = timezone_name
         chart_filters = resolve_chart_range(
             query.get("chart_range", ["30d"])[0],
@@ -3069,13 +3318,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def usage_payload(self, filters: dict) -> dict:
         if self.unibase_path:
-            settings = Unibase(self.unibase_path, migrate=False).settings()
+            database = Unibase(self.unibase_path, migrate=False)
+            settings = database.settings()
+            host = normalize_host(
+                filters.get("host", HOST_SCOPE_ALL),
+                {str(row["host_key"]) for row in database.hosts()},
+            )
+            filters["host"] = host
             generation = int(settings["generation"])
             settings_revision = int(settings["revision"])
             cache_key = (
                 str(self.unibase_path), generation, settings_revision, filters["range"], filters["start_day"], filters["end_day"],
                 bool(filters["ignore_auto_review"]), filters["chart_range"], filters["chart_start_day"],
-                filters["chart_end_day"], bool(filters["include_diagnostics"]), filters["provider"], filters["timezone"],
+                filters["chart_end_day"], bool(filters["include_diagnostics"]), filters["provider"], host, filters["timezone"],
                 bool(filters["workdays_only"]),
             )
             now = time.monotonic()
@@ -3100,6 +3355,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     filters["chart_end_day"],
                     bool(filters["include_diagnostics"]),
                     provider=str(filters["provider"]),
+                    host=host,
                     timezone_name=str(filters["timezone"]),
                     workdays_only=bool(filters["workdays_only"]),
                 )
@@ -3109,9 +3365,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     while len(USAGE_RESPONSE_CACHE) > USAGE_RESPONSE_CACHE_MAX_ENTRIES:
                         USAGE_RESPONSE_CACHE.popitem(last=False)
             payload["sync"] = source_refresh_status()
-            payload["fresh_at"] = unibase_freshness(Unibase(self.unibase_path, migrate=False), str(filters["provider"]))
+            payload["fresh_at"] = unibase_freshness(database, str(filters["provider"]), host)
             return payload
-        return load_usage(
+        payload = load_usage(
             self.db_path,
             str(filters["range"]),
             filters["start_day"],
@@ -3126,6 +3382,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             claude_db_path=self.claude_db_path,
             today=dt.datetime.now(resolve_timezone(str(filters["timezone"]))).date(),
         )
+        # The legacy provider readers have no host dimension. Expose the
+        # normalized aggregate scope so the frontend cannot display a stale
+        # URL-selected remote host over unfiltered local data.
+        payload["host"] = HOST_SCOPE_ALL
+        return payload
 
     def send_body(self, status: int, content_type: str, body: bytes) -> None:
         self.send_response(status)
@@ -3174,6 +3435,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             payload = {
                 "error": f"Could not read {provider_label} usage data.",
                 "provider": filters["provider"],
+                "host": filters["host"],
                 "provider_label": provider_label,
                 "range": filters["range"],
                 "range_start": filters["start_day"],
@@ -3198,6 +3460,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             payload = load_requests(
                 self.unibase_path,
                 provider=query.get("provider", ["all"])[0],
+                host=query.get("host", [HOST_SCOPE_ALL])[0],
                 range_name=query.get("range", ["all"])[0],
                 start_day=query.get("start", [None])[0],
                 end_day=query.get("end", [None])[0],
@@ -3353,10 +3616,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             payload = self.read_json_body()
             if payload != {"confirmation": "RESET UNIBASE"}:
                 raise ValueError("Invalid reset confirmation")
-            operation_id = Unibase(self.unibase_path).create_operation("reset")
+            operation_id, lifecycle_epoch = Unibase(self.unibase_path).create_operation(
+                "reset", return_lifecycle_epoch=True
+            )
             threading.Thread(
                 target=reset_worker,
-                args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path),
+                args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path, lifecycle_epoch),
                 name=f"metermesh-reset-{operation_id}",
                 daemon=True,
             ).start()
@@ -3379,10 +3644,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             database = Unibase(self.unibase_path)
             if database.settings()["state"] == "reset_empty":
                 raise OperationConflict("Unibase is empty; use Reset to rebuild it")
-            operation_id = database.create_operation("resync")
+            operation_id, lifecycle_epoch = database.create_operation(
+                "resync", return_lifecycle_epoch=True
+            )
             threading.Thread(
                 target=resync_worker,
-                args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path),
+                args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path, lifecycle_epoch),
                 name=f"metermesh-resync-{operation_id}",
                 daemon=True,
             ).start()
@@ -3403,7 +3670,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             database = Unibase(self.unibase_path, migrate=False)
             status = database.operation_status(query.get("operation_id", [None])[0])
             status["source_sync"] = source_refresh_status()
-            status["fresh_at"] = unibase_freshness(database, normalize_provider(query.get("provider", ["all"])[0]))
+            provider = normalize_provider(query.get("provider", ["all"])[0])
+            host = normalize_host(
+                query.get("host", [HOST_SCOPE_ALL])[0],
+                {str(row["host_key"]) for row in database.hosts()},
+            )
+            status["fresh_at"] = unibase_freshness(database, provider, host)
             self.send_json(200, status)
         except Exception:
             self.send_json(503, {"error": "Could not read Unibase operation status."})

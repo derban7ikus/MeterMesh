@@ -344,7 +344,7 @@ def pinned_pricing():
 
 PROVIDERS = ("all", "codex", "claude", "opencode")
 
-_VOLATILE_USAGE_KEYS = ("generated_at", "generation", "pricing")
+_VOLATILE_USAGE_KEYS = ("generated_at", "generation", "pricing", "host", "hosts")
 
 _COUNT_QUERIES = {
     "sources": "select count(*) from sources",

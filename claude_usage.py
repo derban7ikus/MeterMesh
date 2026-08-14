@@ -8,7 +8,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from unibase import CLAUDE_PROFILE_KEY, ClosingConnection, Unibase, sanitize_error, stable_id
+from unibase import CLAUDE_PROFILE_KEY, ClosingConnection, EventIdentity, Unibase, sanitize_error, stable_id
 
 
 DEFAULT_CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
@@ -236,7 +236,7 @@ def import_claude_source(
     scanned_files = 0
     processed_records = 0
     seen_paths: list[str] = []
-    dirty_event_keys: set[tuple[str, str, str, str]] = set()
+    dirty_event_keys: set[EventIdentity] = set()
     base = root if root.name == "projects" else root / "projects"
     try:
         for path in files:

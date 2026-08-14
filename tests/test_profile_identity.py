@@ -1,26 +1,28 @@
-"""Identity is widened by adding dimensions, not by changing behaviour.
+"""Identity is widened by adding dimensions while preserving stored keys.
 
 `docs/multihost-handoff.md` §4: `event_key`, `stream_key` and existing
 source-file-key bytes are never re-hashed. So a fresh schema 12 import of the
 fixture has to produce exactly what the schema 11 import produced -- the
 profile column is carried, and nothing else moves.
 
-The same-profile assertions here are §12 test 6. They pass today because every
-Codex row shares the default sentinel; they exist so that A5 and A6 cannot
-split one profile in two without a test saying so.
+The complete state inventory now proves the additional Codex profile during a
+fresh import. The same-profile assertions here are §12 test 6; they ensure
+that `sessions` and `archived_sessions` belonging to one profile still share
+one accounting scope after that correction.
 """
 
 import tempfile
 import unittest
 from pathlib import Path
 
+import codex_usage
 import multihost_fixture as fixture_module
 import schema11
 import unibase
 
 
 class FreshImportParityTests(unittest.TestCase):
-    """Importing at schema 12 must land exactly where schema 11 landed."""
+    """A fresh schema 12 import preserves all non-correction invariants."""
 
     @classmethod
     def setUpClass(cls):
@@ -45,24 +47,61 @@ class FreshImportParityTests(unittest.TestCase):
         with self.fixture.database().connect(readonly=True) as conn:
             return [tuple(row) for row in conn.execute(sql, params)]
 
-    def test_a_fresh_schema_12_import_matches_the_schema_11_import(self):
+    def test_a_fresh_schema_12_import_applies_the_complete_profile_mapping(self):
         found = fixture_module.differences(self.before, self.after)
-
-        self.assertEqual(found, [], found[:10])
+        allowed_prefixes = (
+            "identity.canonical_events",
+            "identity.counts.active_events",
+            "identity.counts.canonical_events",
+            "identity.occurrences_per_canonical",
+            "identity.sessions_per_provider",
+            "usage.all.",
+            "usage.codex.",
+            "requests.all.",
+            "requests.codex.",
+            # The request snapshot carries the global maximum canonical ID;
+            # the split adds one Codex row, so this envelope changes even for
+            # an otherwise untouched provider.
+            "requests.opencode.snapshot",
+        )
+        unexpected = [entry for entry in found if not entry.startswith(allowed_prefixes)]
+        self.assertEqual(unexpected, [], unexpected[:10])
+        self.assertEqual(
+            self.before["identity"]["counts"]["event_variants"],
+            self.after["identity"]["counts"]["event_variants"],
+        )
+        self.assertEqual(
+            self.before["identity"]["counts"]["event_occurrences"],
+            self.after["identity"]["counts"]["event_occurrences"],
+        )
+        self.assertEqual(self.before["identity"]["sessions_per_provider"], [
+            ["claude", 1], ["codex", 3], ["opencode", 1],
+        ])
+        self.assertEqual(self.after["identity"]["sessions_per_provider"], [
+            ["claude", 1], ["codex", 4], ["opencode", 1],
+        ])
 
     def test_the_index_is_at_schema_12(self):
         self.assertEqual(self.query("pragma user_version")[0][0], 12)
 
     def test_every_written_row_carries_a_host_and_a_profile(self):
+        candidate, complete = codex_usage.state_profile_map(
+            self.fixture.state_path, self.fixture.codex_root.resolve()
+        )
+        self.assertTrue(complete)
+        expected = {
+            ("claude", "local", unibase.CLAUDE_PROFILE_KEY),
+            ("opencode", "local", unibase.OPENCODE_PROFILE_KEY),
+            *(
+                ("codex", "local", profile)
+                for profile in set(candidate.values())
+            ),
+        }
         for table in ("event_variants", "canonical_events", "active_events"):
             with self.subTest(table=table):
                 self.assertEqual(
-                    self.query(f"select distinct provider, host_key, profile_key from {table} order by 1"),
-                    [
-                        ("claude", "local", unibase.CLAUDE_PROFILE_KEY),
-                        ("codex", "local", unibase.CODEX_DEFAULT_PROFILE_KEY),
-                        ("opencode", "local", unibase.OPENCODE_PROFILE_KEY),
-                    ],
+                    set(self.query(f"select distinct provider, host_key, profile_key from {table}")),
+                    expected,
                 )
 
     def test_one_profile_spanning_sessions_and_archived_sessions_deduplicates(self):

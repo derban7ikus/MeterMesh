@@ -9,7 +9,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-from unibase import LOCAL_HOST_KEY, OPENCODE_PROFILE_KEY, Unibase
+from unibase import EventScope, LOCAL_HOST_KEY, OPENCODE_PROFILE_KEY, Unibase
 from unibase import default_opencode_data_dir, open_source_sqlite_readonly, sanitize_error, stable_id
 
 
@@ -185,6 +185,7 @@ def import_opencode_source(
     source_root = Path(source["root_path"])
     db_path = db_override or (source_root if source_root.name == "opencode.db" else source_root / "opencode.db")
     scan_generation = unibase.begin_source_scan(source_id)
+    scope = EventScope(str(source.get("host_key") or LOCAL_HOST_KEY), OPENCODE_PROFILE_KEY, "opencode")
     relative_path = f'file:{stable_id("opencode", "source-file", "opencode.db")}'
     previous = unibase.file_checkpoint(source_id, relative_path)
     try:
@@ -217,7 +218,7 @@ def import_opencode_source(
                 if row["id"]
             ]
             existing_keys = unibase.source_event_keys(
-                source_id, LOCAL_HOST_KEY, OPENCODE_PROFILE_KEY, "opencode"
+                source_id, scope
             )
             missing_older_event = any(
                 event_key not in existing_keys and updated_at < cursor_time
@@ -283,7 +284,7 @@ def import_opencode_source(
             dirty_event_keys = unibase.add_events(source_id, source_file_id, parsed_events, scan_generation)
         else:
             dirty_event_keys = unibase.replace_source_event_updates(
-                source_id, source_file_id, LOCAL_HOST_KEY, OPENCODE_PROFILE_KEY, "opencode",
+                source_id, source_file_id, scope,
                 parsed_events, all_event_keys, scan_generation
             )
         cursor = (

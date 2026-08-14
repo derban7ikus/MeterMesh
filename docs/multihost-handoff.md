@@ -49,8 +49,8 @@ Core implementation:
   consolidation, and telemetry import.
 - `claude_usage.py` / `opencode_usage.py` — provider adapters.
 - `dashboard_api.py` — read plane, HTTP/API filters, refresh, and publication.
-- `src/provider-state.js` / `src/main.js` — frontend scope-state pattern and
-  future host-aware presentation.
+- `src/provider-state.js` / `src/host-state.js` / `src/main.js` — provider and
+  host scope state plus the host-aware presentation.
 
 Verification and design record:
 
@@ -67,10 +67,10 @@ Verification and design record:
 
 ## Status
 
-**Status as of 2026-08-13:** design approved, §6 answered, Stage A in
-progress. `A1`–`A6` are implemented on branch `feat/multihost-stage-a`.
-Base commit `37718f2`. **The task breakdown is §15; the next task is `A7`,
-and §17 records the implemented `A6` behavior and everything else a new
+**Status as of 2026-08-14:** design approved, §6 answered, Stage A and Stage B
+complete on branch `feat/multihost-stage-a`; only the release-gate tasks remain.
+Base commit `37718f2`. **The task breakdown is §15; §17 records the
+implemented Stage A behavior and the host-aware implementation decisions a new
 session needs.**
 
 | Commit / status | Task |
@@ -81,9 +81,9 @@ session needs.**
 | `8425c89` | `A3`+`A4` carry the profile through the writer and the projection |
 | `c3e4f82` | `A5` derive a Codex profile from the state inventory |
 | `24b42fc` | `A6` prove Codex profile bindings transactionally |
-| local tip | A6 review corrections, verification gates, and this handoff alignment |
+| working tree | Stage A review corrections, complete Stage B host widening, verification gates, and handoff alignment |
 
-Suite: `PYTHONPATH=.:tests python3 -m unittest discover -s tests -p "test_*.py"` — 186 tests, green. `node --test tests/*.test.mjs` — 46 tests, green.
+Suite: `PYTHONPATH=.:tests python3 -m unittest discover -s tests -p "test_*.py"` — 203 tests, green. `node --test tests/*.test.mjs` — 49 tests, green. `npm run build`, `npm run check`, and `git diff --check` are green.
 
 Tracking issue: <https://github.com/Greenleaf77/MeterMesh/issues/13>
 
@@ -204,11 +204,11 @@ The five frozen rules:
 
 1. **Migration baseline.** Every pre-existing unresolved Codex row takes the configured/default-profile sentinel and `fallback_unresolved`. The schema 11 projection stays exactly unchanged.
 2. **Proven correction.** When a complete, validated, unambiguous mapping attributes every affected occurrence, run the §5 split/merge as one transactional transformation, then mark the committed bindings `proven`.
-3. **Monotonic proven bindings.** If `state_5.sqlite` later becomes missing, incomplete or ambiguous, keep the last proven bindings and the active projection unchanged. Never collapse proven profiles back to the default sentinel because discovery is momentarily unavailable.
+3. **Monotonic proven bindings.** If `state_5.sqlite` later becomes missing, incomplete or ambiguous, keep the last proven bindings and do not reconcile or remove committed external history. Deterministic default-profile `file:` imports may continue, but discovery loss never collapses a proven profile back to the default sentinel or authorizes external deletion.
 4. **No partial correction.** If any relevant occurrence is unmapped or multiply mapped, abort the whole rebinding. No partial change to totals or sessions.
 5. **New files are pending, not imported.** Default-globbed `file:…` rollouts map deterministically to the default profile. A newly seen external subtree or file with no proven profile mapping stays **pending**: it contributes no occurrence, stream, canonical row or active total until a complete mapping proves its profile. Mark the source stale with a sanitized diagnostic and do not mutate committed data.
 
-Rule 5 is new behaviour, not a restatement. Today `import_codex_source` imports every external rollout that `_validated_state_rollout` accepts (`codex_usage.py:234-248`). Stage A must hold unproven ones back.
+Rule 5 is new behaviour, not a restatement. Before Stage A, `import_codex_source` imported every external rollout that `_validated_state_rollout` accepted (`codex_usage.py:234-248`). Stage A holds unproven external ones back while keeping deterministic local imports usable.
 
 Rule 3 has a direct consequence for §10: the reindex publication epoch compare **must include `binding_revision`**. Full reindex copies main → staging → writes staging over main, so a proven binding committed to main after the staging copy would otherwise be destroyed — which is exactly the regression rule 3 forbids.
 
@@ -225,6 +225,16 @@ Final gate: ONE complete schema 11 -> 12 migration and release
 Stages A and B are internal review stages, stacked branches or commits. No supported build may stamp an intermediate profile-only layout as schema 12. Users must not cross 12 then 13 for this feature. Identity tables are rebuilt once.
 
 Consequence to keep in mind: the riskiest code ships in one irreversible migration (the ladder only moves forward). The pre-migration database backup and documented recovery path are mandatory, not optional.
+
+Before rebuilding a schema 11 database, MeterMesh creates and verifies a
+standalone SQLite backup beside the database at
+`unibase.sqlite3.pre-migration-11.bak`. The backup must pass
+`PRAGMA integrity_check` and `PRAGMA foreign_key_check`; a failed or unverifiable
+backup aborts migration before any schema-12 table is committed. The backup is
+retained after a successful migration. To recover, stop MeterMesh, remove the
+database's `-wal` and `-shm` sidecars, copy the `.pre-migration-11.bak` file over
+the database path, verify `PRAGMA integrity_check` reports `ok`, and restart the
+application so the migration can be retried.
 
 Later stages, unchanged from round 1:
 
@@ -252,7 +262,7 @@ Each host import is **one unit** under a maintenance lock keyed by the canonical
 
 Reset, Resync, Full reindex and Forget advance a lifecycle epoch that invalidates stale queued host units. Disconnect at a host boundary skips that host while retaining its replica and history.
 
-**Lock key must include the Unibase path.** Today `OPERATION_LOCKS.acquire("maintenance")` is a process-global literal at six sites, while connection locks are already path-scoped (`f"db:{self.path}"`, `unibase.py:448`). Sites: `dashboard_api.py:2183`, `:2231`, `:2521`; `unibase.py:690`, `:1354`, `:1375`. Note `staging.reset()` (`unibase.py:1354`) currently takes the global lock, so staging work blocks main operations; path scoping deliberately removes that coupling. The publication step keeps the **main** path's lock.
+**Lock key must include the Unibase path.** Before B2, `OPERATION_LOCKS.acquire("maintenance")` was a process-global literal at six sites, while connection locks were already path-scoped (`f"db:{self.path}"`, `unibase.py:448`). B2 replaces those sites with the canonical path key and extends it to every writer that can change staged state. The publication step keeps the **main** path's lock.
 
 ## 10. Full reindex publication — real existing defect
 
@@ -481,7 +491,7 @@ Widen the dirty-key tuple and every write that keys on `(provider, event_key)`: 
 **Decided while writing `A3`+`A4`:** they are **one commit**. `A3`'s gate is a green suite, and the suite cannot be green while the writer names a profile the projection ignores. One helper, `event_identity()`, produces the tuple, and `EVENT_IDENTITY_COLUMNS` builds the SQL for it, so no query can key on part of the tuple by accident.
 **Also decided:** `profile_key` is **required** in the event dict, not defaulted per provider. A Codex event that quietly took the default profile because a caller forgot to name one would merge two profiles again. `host_key` still defaults to `'local'` until `B1`. The cost is that every synthetic event in the suite names a profile; that churn is the widened contract, visible.
 **Also decided:** the fixture gained one payload. The default profile now repeats a payload across its live `sessions` **and** its `archived_sessions`, because §12 test 6 had no data to stand on otherwise, and that pair is exactly what `A6` must not split. It moves no measured baseline in §16.
-**Extra gate now in place:** a fresh schema 12 import of the fixture reproduces the schema 11 import exactly — same identity rows, stored key bytes, totals, and surrogate-ID sums in the Requests snapshot token (`tests/test_profile_identity.py`). That is a stronger statement than the migration test, and it is what proves identity widened rather than changed.
+**Extra gate now in place:** a fresh schema 12 import of the fixture proves the complete profile mapping and applies only the demonstrated historical correction — stored key bytes, provenance, source counts, event-variant/occurrence counts and all non-Codex accounting remain equal (`tests/test_profile_identity.py`). This proves identity widened rather than changing the provider contract.
 
 #### Task A5: Subtree → profile derivation
 - [X] Implemented and verified by `tests/test_codex_profile_binding.py`.
@@ -500,57 +510,78 @@ The §5 steps 1–7 as one transaction, then mark the bindings `proven` and adva
 **Gate:** §12 tests 2 and 5. The fixture's collision becomes two canonical events and two streams; the explicit allowed-change assertion proves that every other number stays equal.
 
 #### Task A7: Pending unmapped files (§6 rule 5, new behaviour)
-- [ ] Hold new external files pending and add the §12 test 4 gate.
+- [X] Hold new external files pending and add the §12 test 4 gate.
 
-A newly seen external subtree or file with no proven mapping contributes no occurrence, stream, canonical row or active total. Mark the source stale with a sanitized diagnostic. Do not mutate committed data. Today `import_codex_source` imports every rollout `_validated_state_rollout` accepts (`codex_usage.py:234-248`).
-**Gate:** §12 test 4.
+A newly seen external subtree or file with no proven profile mapping contributes no occurrence, stream, canonical row or active total. Mark the source stale with a sanitized diagnostic. Do not mutate committed data. `import_codex_source` admits each external rollout only when its subtree has a proven registry binding; incomplete discovery therefore keeps known external history while deterministic default-profile `file:` imports remain usable.
+**Gate:** §12 test 4, `tests/test_stage_a.py` pending-file tests.
 
 #### Task A8: Monotonic proven bindings (§6 rule 3)
-- [ ] Complete the refresh/restart/Full-reindex gate for retained proven bindings.
+- [X] Complete the refresh/restart/Full-reindex gate for retained proven bindings.
 
-A later missing, incomplete or ambiguous `state_5.sqlite` never collapses a proven binding back to the sentinel.
-**Gate:** §12 test 3, across refresh and restart.
+A later missing, incomplete or ambiguous `state_5.sqlite` never collapses a proven binding back to the sentinel. Full reindex retains occurrence-backed proven external history while the inventory is unavailable, then rebuilds the projection after all sources finish.
+**Gate:** §12 test 3, `tests/test_stage_a.py` restart/Full-reindex retention test.
 
 #### Task A9: Reindex publication epoch (§10 and §6 rule 3)
-- [ ] Include `binding_revision` in the staging publication compare and add its gate.
+- [X] Include `binding_revision` in the staging publication compare and add its gate.
 
-Capture the settings revision **and `binding_revision`** when staging starts; compare under the main-path publication lock immediately before `source_conn.backup(destination)` (`dashboard_api.py:2519`); discard or restart on any change. Never selectively replay rows.
-**Gate:** the Full reindex half of §12 test 3.
+Capture the settings revision, `binding_revision`, projection generation and a source/registry epoch when staging starts; compare under the main-path publication lock immediately before `source_conn.backup(destination)` (`dashboard_api.py:2519`); discard or restart on any change. Never selectively replay rows. The stale snapshot is discarded with a sanitized operation error.
+**Gate:** `tests/test_stage_a.py` settings/binding epoch tests.
 
 #### Task A10: Stage A test matrix
-- [ ] Run the complete migration → refresh → Resync → Full reindex → reopen matrix.
+- [X] Run the complete migration → refresh → Resync → Full reindex → reopen matrix.
 
-Extend `tests/multihost_fixture.py` with a before/after migration harness, and add §12 tests 1–6 as real tests. Run the fixture through migration → incremental refresh → non-destructive Resync → Full reindex → reopen.
+The fixture harness and §12 tests 1–6 are real tests. `tests/test_stage_a.py` runs the fixture through migration → incremental refresh → non-destructive Resync → Full reindex → reopen; the focused tests cover pending files, retained proven history and stale publication epochs.
 
 ### 15.4 Stage B — host widening and read plane
 
 #### Task B1: Host registry and `local` bootstrap
-- [ ] Add the host table, reserved `local` key, opaque immutable keys, and editable display names.
+- [X] Add the host table, reserved `local` key, opaque immutable keys, and editable display names.
 
-`host_key` stops being a constant.
+`hosts` is created and seeded with the local `This device` row in fresh schema
+12 databases and in the 11 → 12 migration. Remote keys are validated opaque
+identifiers, generated keys are stable, display names are editable, and source
+registration ensures the source's host exists. Provider event writes take the
+host from the source registry, so an adapter that omits host metadata cannot
+silently import into `local`.
 
 #### Task B2: Path-scoped operation locks
-- [ ] Replace the six global maintenance-lock literals with path-scoped keys.
+- [X] Replace the six global maintenance-lock literals with path-scoped keys.
 
-Replace the six `OPERATION_LOCKS.acquire("maintenance")` literals with a key that includes the Unibase path (§9): `dashboard_api.py:2183`, `:2231`, `:2521`; `unibase.py:690`, `:1354`, `:1375`. Publication keeps the **main** path's lock.
+The Stage-A implementation replaces the six `OPERATION_LOCKS.acquire("maintenance")` literals with a key that includes the Unibase path (§9): `dashboard_api.py:2183`, `:2231`, `:2521`; `unibase.py:690`, `:1354`, `:1375`. It also uses that key for settings, source registration/enabling, source transactions, operation creation, and projection rebuilds so every writer that can change a staged database shares the same path-scoped lock. Publication keeps the **main** path's lock.
 
 #### Task B3: Per-host import unit
-- [ ] Add deterministic per-host import units and lifecycle-epoch invalidation.
+- [X] Add deterministic per-host import units and lifecycle-epoch invalidation.
 
-One unit per host under the maintenance lock, deterministic order (`local` first, then `host_key` ascending), commit or roll back as one unit, lifecycle epoch invalidates stale queued units (§9).
+`import_host_sources` runs one host under the path-scoped maintenance lock,
+re-reads eligible sources, imports them in deterministic order, and commits or
+rolls back the complete host unit. Refresh, Resync, and Full reindex process
+`local` first, then `host_key` ascending. Reset/Resync lifecycle transitions
+advance `app_settings.lifecycle_epoch`; queued units with an older epoch are
+discarded as stale.
 
 #### Task B4: Read-plane host scope
-- [ ] Add host filtering and host-aware cache keys.
+- [X] Add host filtering and host-aware cache keys.
 
-The usage/chart WHERE builder (`dashboard_api.py:1140`), the Requests clause list (`:1879-1893`), the usage cache key tuple (`:60`, `:3076`), and the API filter parameter.
+Usage, charts, diagnostics, Requests, freshness, API parameters, and frontend
+cache scopes carry a normalized host key. `all` remains the additive aggregate
+over every registered host, and unknown/unsafe host values normalize back to
+`all`.
 
 #### Task B5: Frontend host scope
-- [ ] Add host state using the existing provider-state pattern while keeping one aggregated Codex view.
+- [X] Add host state using the existing provider-state pattern while keeping one aggregated Codex view.
 
-Copy the `src/provider-state.js` + `src/main.js` pattern. The Codex view stays one aggregated view — **no profile selector** (§8).
+`src/host-state.js` and `src/main.js` preserve host state in the URL,
+requests, diagnostics, table scopes, and rendered host switcher. The Codex view
+stays one aggregated view — **no profile selector** (§8).
 
 #### Task B6: Stage B tests
-- [ ] Cover host filtering, `all`-equals-sum, cache-key separation, and local import committing while remote sync is blocked.
+- [X] Cover host filtering, `all`-equals-sum, cache-key separation, and local import committing while remote sync is blocked.
+
+`tests/test_stage_b.py` covers registry invariants, source-authoritative host
+writes, usage/Requests filtering, unknown-host normalization, cache separation,
+stale lifecycle units, atomic host rollback, and local-first scheduling.
+`tests/host-state.test.mjs` covers selector ordering, normalization, URL/API
+state, and host-scoped frontend caches.
 
 ### 15.5 Release gate for PR 1
 
@@ -560,7 +591,7 @@ Copy the `src/provider-state.js` + `src/main.js` pattern. The Codex view stays o
 Verify no intermediate commit stamps 12 with a partial layout.
 
 #### Task R2: Recovery path
-- [ ] Require the pre-migration database backup and document recovery.
+- [X] Require the pre-migration database backup and document recovery.
 
 Mandatory, not optional (§7) — the ladder only moves forward.
 
@@ -610,7 +641,7 @@ The mount goes in an **optional profile or a test-only override**. Never in the 
 
 `A1` → `A2` is the critical path and must land first; nothing else can be validated until the baseline provably moves no number. `A3` and `A4` follow together — they landed as one commit, for the reason recorded under `A4`. `A5` → `A6` → `A7` → `A8` are sequential because each consumes the previous one's state. `A9` depends only on `A8`'s `binding_revision` column, so it can be written in parallel; the column exists already (`app_settings.binding_revision`, plus a per-row stamp on `codex_subtrees`), so `A9` is unblocked today. `A10` grows with every task and is not a separate final step.
 
-In Stage B, `B2` is independent of everything and can be done at any time. `B4` and `B5` are mechanical and parallel once `B1` lands.
+In Stage B, `B2` is independent of everything and can be done at any time. `B4` and `B5` are mechanical and parallel once `B1` lands. `B6` closes the host lifecycle and read-plane gates after B1–B5.
 
 ## 16. What is built and verification evidence
 
@@ -630,9 +661,17 @@ In Stage B, `B2` is independent of everything and can be done at any time. `B4` 
 
 `tests/test_migration_11_to_12.py` — the `A2` gate: no number moves, every surrogate ID survives, every row takes the local host and its default profile, every existing subtree registers as `fallback_unresolved`, the registry stores no path, and the migrated layout equals a fresh schema 12 layout. One test deletes every provider file before migrating, which is how §12's "no provider file is reparsed" is proven rather than asserted.
 
-`tests/test_profile_identity.py` — the `A3`+`A4` gate: a fresh schema 12 import equals the schema 11 import field for field, every written row carries a host and a profile, and §12 test 6 (one profile spanning `sessions` and `archived_sessions` stays one canonical event, keyed by `same_profile_event_key()`).
+`tests/test_profile_identity.py` — the `A3`+`A4` gate plus fresh complete-profile admission: non-correction identity/provenance remains equal to schema 11, every written row carries a host and a profile, and §12 test 6 (one profile spanning `sessions` and `archived_sessions` stays one canonical event, keyed by `same_profile_event_key()`).
 
 `tests/test_codex_profile_binding.py` — the `A5` gate: both directories of one profile resolve to one profile, the configured root is the default sentinel, the two fixture profiles are distinct, no derived key carries a path, a missing / unreadable / partly unusable inventory is reported incomplete, a symlinked profile home is not a second profile, and the registry readers report what the migration seeded.
+
+`tests/test_stage_a.py` — the `A7`–`A10` gates: pending external files remain outside committed identity rows; proven bindings survive restart and Full reindex when state discovery is unavailable; settings and binding epochs reject stale staging publication; and the schema 11 fixture passes migration, refresh, Resync, Full reindex and reopen.
+
+`tests/test_stage_b.py` and `tests/host-state.test.mjs` — the B1/B3–B6 gates:
+the local and opaque remote host registry, source-authoritative host identity,
+host-filtered Usage and Requests, additive `all` totals, cache separation,
+stale lifecycle rejection, atomic host rollback, local-first scheduling, and
+frontend host URL/selector state.
 
 Measured schema 11 behaviour of the fixture (the pre-migration baseline):
 
@@ -657,11 +696,11 @@ The correction is not part of the file scan. It is a relational transformation o
 
 ```text
 candidate, complete = state_profile_map(state_path, root)
-if not complete:            -> do nothing at all (rule 3: keep proven bindings, keep the projection)
+if not complete:            -> do not correct or remove external history; admit only deterministic `file:` rows and proven external rows
 bindings = unibase.codex_subtree_bindings()
 target profile of a source file:
     file:…                  -> CODEX_DEFAULT_PROFILE_KEY          (§5, deterministic)
-    external:<subtree>:…    -> candidate[subtree]                 (absent -> unmapped -> abort everything)
+    external:<subtree>:…    -> committed proven binding            (absent -> pending)
     no source file at all   -> unmapped -> abort everything
 ```
 

@@ -202,7 +202,7 @@ class CodexUsageAdapterTests(unittest.TestCase):
         self.assertTrue(source["stale"])
         self.assertEqual(source["discovery_status"], "error")
 
-    def test_missing_external_file_preserves_committed_event_until_state_removes_it(self):
+    def test_missing_external_file_preserves_committed_event_when_state_mapping_disappears(self):
         external_path = self.root / ".codex-work" / "sessions" / "b" / "rollout-external.jsonl"
         write_rows(external_path, [session_meta("external"), token("2026-07-16T12:01:00Z", usage(7))])
         state_path = self.codex_root / "state_5.sqlite"
@@ -216,7 +216,11 @@ class CodexUsageAdapterTests(unittest.TestCase):
         with sqlite3.connect(state_path) as conn:
             conn.execute("delete from threads")
         self.import_source()
-        self.assertEqual(self.unibase.active_event_rows("codex"), [])
+        # An empty state inventory is not authoritative deletion.  The
+        # previously proven external subtree remains committed until a later
+        # complete inventory can account for it again.
+        self.assertEqual(len(self.unibase.active_event_rows("codex")), 1)
+        self.assertTrue(self.unibase.sources("codex")[0]["stale"])
 
     def test_required_state_inventory_rejects_incomplete_reindex_input(self):
         (self.codex_root / "sessions").mkdir(parents=True)

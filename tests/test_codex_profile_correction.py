@@ -240,6 +240,22 @@ class CodexProfileCorrectionTests(unittest.TestCase):
             [],
         )
 
+    def test_candidate_cannot_hide_a_missing_external_subtree(self):
+        database = unibase.Unibase(Path(self.temp_dir.name) / "missing-subtree.sqlite3")
+
+        before = fixture_module.snapshot(database.path)
+        result = database.apply_codex_profile_bindings(
+            {"subtree-a": "profile-a"},
+            external_subtrees={"subtree-a", "subtree-b"},
+        )
+
+        self.assertEqual(result["status"], "unmapped")
+        self.assertEqual(database.codex_subtree_bindings(), {})
+        self.assertEqual(
+            fixture_module.differences(before, fixture_module.snapshot(database.path)),
+            [],
+        )
+
     def test_missing_state_keeps_the_proven_split_and_projection(self):
         before = self.after_correction
         self.fixture.state_path.unlink()

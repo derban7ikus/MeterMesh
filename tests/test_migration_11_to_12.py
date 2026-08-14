@@ -203,5 +203,40 @@ class MigrationWithoutProviderFilesTests(unittest.TestCase):
         self.assertEqual(found, [], found[:10])
 
 
+class MigrationRecoveryTests(unittest.TestCase):
+    def test_migration_backup_is_verified_and_restores_schema_11(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        fixture, _ = _build(Path(temp_dir.name))
+        path = fixture.unibase_path
+        queries = {
+            "sources": "select source_id from sources order by 1",
+            "source_files": "select source_file_id, relative_path from source_files order by 1",
+            "event_variants": "select event_variant_id, payload_hash from event_variants order by 1",
+            "canonical_events": "select canonical_event_id, event_key from canonical_events order by 1",
+            "active_events": "select canonical_event_id, event_variant_id from active_events order by 1",
+        }
+        identifiers_before = {
+            name: _raw(path, sql) for name, sql in queries.items()
+        }
+
+        unibase.Unibase(path).migrate()
+        backup = unibase.migration_backup_path(path)
+        self.assertTrue(backup.is_file())
+        self.assertEqual(_raw(backup, "pragma user_version"), [(11,)])
+        self.assertEqual(_raw(backup, "pragma integrity_check"), [("ok",)])
+        self.assertEqual(_raw(backup, "pragma foreign_key_check"), [])
+
+        # Recovery is a stop-the-app file replacement. Remove SQLite sidecars
+        # before copying the standalone backup back into place.
+        path.unlink()
+        for suffix in ("-wal", "-shm"):
+            Path(str(path) + suffix).unlink(missing_ok=True)
+        shutil.copy2(backup, path)
+        self.assertEqual(_raw(path, "pragma user_version"), [(11,)])
+        for name, sql in queries.items():
+            self.assertEqual(_raw(path, sql), identifiers_before[name])
+
+
 if __name__ == "__main__":
     unittest.main()

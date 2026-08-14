@@ -13,12 +13,13 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, NamedTuple
 
 
 SCHEMA_VERSION = 12
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode")
+MIGRATION_BACKUP_SUFFIX = ".pre-migration-11.bak"
 
 # Identity dimensions of schema 12 (docs/multihost-handoff.md §3, §4).
 #
@@ -32,6 +33,8 @@ PROVIDERS = ("codex", "claude", "opencode")
 # deduplicating them, because SQLite treats every NULL in a UNIQUE index as
 # distinct.
 LOCAL_HOST_KEY = "local"
+ALL_HOST_KEY = "all"
+LOCAL_HOST_DISPLAY_NAME = "This device"
 CODEX_DEFAULT_PROFILE_KEY = "codex:default"
 CLAUDE_PROFILE_KEY = "claude:default"
 OPENCODE_PROFILE_KEY = "opencode:default"
@@ -48,10 +51,27 @@ DEFAULT_PROFILE_KEYS = {
 BINDING_FALLBACK_UNRESOLVED = "fallback_unresolved"
 BINDING_PROVEN = "proven"
 
+# Results returned by the transactional Codex profile-binding operation. Keep
+# these separate from the persisted binding-status values above: callers use
+# them to decide whether a candidate can be admitted, while the database
+# values describe the lifecycle of a registered subtree.
+CODEX_BINDING_RESULT_NO_RELEVANT_SUBTREES = "no_relevant_subtrees"
+CODEX_BINDING_RESULT_UNMAPPED = "unmapped"
+CODEX_BINDING_RESULT_AMBIGUOUS = "ambiguous"
+CODEX_BINDING_RESULT_ALREADY_PROVEN = "already_proven"
+CODEX_BINDING_RESULT_PROVEN = BINDING_PROVEN
+
+# `external:` is nine characters and SQLite's substr() positions are
+# one-based, so the opaque subtree begins at position ten. Keep the expression
+# in one place; callers substitute an appropriately qualified path column.
+CODEX_SUBTREE_KEY_SQL = "substr({path}, 10, instr(substr({path}, 10), ':') - 1)"
+CODEX_SUBTREE_KEY_VALID_SQL = "instr(substr({path}, 10), ':') > 1"
+
 SOURCE_PRIORITIES = {"live": 1000, "normalized_backup": 500, "legacy_backup": 400}
 SNAPSHOT_FORMAT = "metermesh-provider-snapshot"
 MAX_SAFE_ERROR_LENGTH = 240
 DEFAULT_NON_WORKING_WEEKDAYS = [5, 6]
+HOST_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
 
 
 def fnv1a32_utf8(value: str) -> int:
@@ -176,11 +196,25 @@ def stable_id(*parts: object) -> str:
     return digest[:24]
 
 
+def migration_backup_path(path: Path | str) -> Path:
+    """Return the durable pre-11-to-12 recovery copy for one Unibase."""
+    database_path = Path(path).expanduser()
+    return database_path.with_name(database_path.name + MIGRATION_BACKUP_SUFFIX)
+
+
 def safe_display_label(value: object, fallback: str) -> str:
     text = str(value or fallback).replace("\r", " ").replace("\n", " ").strip()
     if "/" in text or "\\" in text:
         text = text.replace("\\", "/").rstrip("/").split("/")[-1]
     return (text or fallback)[:120]
+
+
+def validate_host_key(value: object) -> str:
+    """Validate an opaque host key without allowing paths or query fragments."""
+    host_key = str(value or "").strip()
+    if host_key == ALL_HOST_KEY or not HOST_KEY_PATTERN.fullmatch(host_key):
+        raise ValueError("Invalid host key")
+    return host_key
 
 
 def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
@@ -199,6 +233,53 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return conn
 
 
+def _create_verified_migration_backup(conn: sqlite3.Connection, database_path: Path) -> Path:
+    """Create and verify the recovery copy before rebuilding schema 11 tables.
+
+    The temporary file is renamed only after SQLite's integrity and foreign-key
+    checks pass, so a failed backup can never be mistaken for a recovery point.
+    """
+    backup_path = migration_backup_path(database_path)
+    temporary_path = backup_path.with_name(f".{backup_path.name}.tmp")
+    temporary_path.unlink(missing_ok=True)
+    try:
+        destination = sqlite3.connect(temporary_path, timeout=30, check_same_thread=False)
+        try:
+            conn.backup(destination)
+            destination.commit()
+        finally:
+            destination.close()
+
+        with _connect(temporary_path, readonly=True) as verification:
+            integrity = verification.execute("pragma integrity_check").fetchone()
+            if integrity is None or str(integrity[0]).lower() != "ok":
+                raise RuntimeError("SQLite integrity check failed")
+            foreign_key_violations = verification.execute("pragma foreign_key_check").fetchall()
+            if foreign_key_violations:
+                raise RuntimeError(
+                    f"SQLite foreign-key check failed with {len(foreign_key_violations)} violation(s)"
+                )
+            if int(verification.execute("pragma user_version").fetchone()[0]) != 11:
+                raise RuntimeError("Migration backup has the wrong schema version")
+
+        with temporary_path.open("rb") as backup_file:
+            os.fsync(backup_file.fileno())
+        os.replace(temporary_path, backup_path)
+        try:
+            directory_fd = os.open(backup_path.parent, os.O_RDONLY)
+        except OSError:
+            directory_fd = None
+        if directory_fd is not None:
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        return backup_path
+    except Exception as exc:
+        temporary_path.unlink(missing_ok=True)
+        raise RuntimeError("Could not create and verify the pre-migration Unibase backup") from exc
+
+
 MIGRATION_1 = """
 create table app_settings (
     id integer primary key check (id = 1),
@@ -211,6 +292,7 @@ create table app_settings (
     non_working_weekdays text not null default '[5,6]',
     generation integer not null default 0,
     binding_revision integer not null default 0,
+    lifecycle_epoch integer not null default 0,
     state text not null default 'ready',
     created_at text not null,
     updated_at text not null
@@ -227,6 +309,17 @@ create table known_models (
     last_seen_at text not null,
     color_slot integer
 );
+
+create table hosts (
+    host_key text primary key,
+    display_name text not null,
+    is_local integer not null default 0 check (is_local in (0, 1)),
+    created_at text not null,
+    updated_at text not null,
+    check ((host_key = 'local') = (is_local = 1))
+);
+
+create unique index one_local_host on hosts(is_local) where is_local = 1;
 
 create table sources (
     source_id text primary key,
@@ -648,22 +741,59 @@ create table if not exists codex_subtrees (
 )
 """
 
+_MIGRATION_12_HOSTS = """
+create table if not exists hosts (
+    host_key text primary key,
+    display_name text not null,
+    is_local integer not null default 0 check (is_local in (0, 1)),
+    created_at text not null,
+    updated_at text not null,
+    check ((host_key = 'local') = (is_local = 1))
+);
+create unique index if not exists one_local_host on hosts(is_local) where is_local = 1;
+"""
+
+
+def _ensure_host_registry_conn(conn: sqlite3.Connection) -> None:
+    """Ensure the Stage B registry exists and always has the local host."""
+    conn.execute(
+        """
+        create table if not exists hosts (
+            host_key text primary key,
+            display_name text not null,
+            is_local integer not null default 0 check (is_local in (0, 1)),
+            created_at text not null,
+            updated_at text not null,
+            check ((host_key = 'local') = (is_local = 1))
+        )
+        """
+    )
+    conn.execute("create unique index if not exists one_local_host on hosts(is_local) where is_local = 1")
+    now = utc_now()
+    conn.execute(
+        """
+        insert into hosts(host_key, display_name, is_local, created_at, updated_at)
+        values (?, ?, 1, ?, ?)
+        on conflict(host_key) do nothing
+        """,
+        (LOCAL_HOST_KEY, LOCAL_HOST_DISPLAY_NAME, now, now),
+    )
+
 # Every pre-existing `external:<subtree_key>:<file_key>` source-file key names a
 # subtree that already exists. The baseline binds all of them to the default
 # profile as an unresolved fallback, which is what keeps the schema 11
-# projection exactly unchanged (§6 rule 1). `external:` is nine characters, so
-# the subtree key starts at position ten and ends at the next colon.
-_MIGRATION_12_SEED_SUBTREES = """
+# projection exactly unchanged (§6 rule 1).
+_MIGRATION_12_SEED_SUBTREES = f"""
 insert or ignore into codex_subtrees(
     host_key, subtree_key, profile_key, binding_status, binding_revision, first_seen_at
 )
 select distinct :host,
-       substr(sf.relative_path, 10, instr(substr(sf.relative_path, 10), ':') - 1),
+       {CODEX_SUBTREE_KEY_SQL.format(path="sf.relative_path")},
        :profile, :status, 0, :now
 from source_files sf
 join sources s on s.source_id = sf.source_id
 where s.provider = 'codex' and sf.relative_path like 'external:%'
-  and instr(substr(sf.relative_path, 10), ':') > 1
+  and {CODEX_SUBTREE_KEY_VALID_SQL.format(path="sf.relative_path")}
 """
 
 
@@ -700,6 +830,9 @@ def _migrate_11_to_12(conn: sqlite3.Connection) -> None:
         columns = {row[1] for row in conn.execute("pragma table_info(app_settings)")}
         if "binding_revision" not in columns:
             conn.execute("alter table app_settings add column binding_revision integer not null default 0")
+        if "lifecycle_epoch" not in columns:
+            conn.execute("alter table app_settings add column lifecycle_epoch integer not null default 0")
+        _ensure_host_registry_conn(conn)
         conn.execute(_MIGRATION_12_CODEX_SUBTREES.strip())
         conn.execute(
             _MIGRATION_12_SEED_SUBTREES.strip(),
@@ -738,6 +871,17 @@ class OperationLocks:
 OPERATION_LOCKS = OperationLocks()
 
 
+def maintenance_lock_key(path: Path | str) -> str:
+    """Return the process-wide maintenance lock for one canonical database.
+
+    Every writer that can change a staged database's settings, registry, source
+    registry, or projection must use this same key.  A path-less lock lets a
+    Full reindex compare epochs and then lose a write in the gap before the
+    wholesale SQLite backup.
+    """
+    return f"maintenance:{Path(path).expanduser().resolve()}"
+
+
 @dataclass(frozen=True)
 class DiscoveredSource:
     source_id: str
@@ -761,7 +905,24 @@ EVENT_IDENTITY_COLUMNS = ("host_key", "profile_key", "provider", "event_key")
 _EVENT_IDENTITY_MATCH = " and ".join(f"{column} = ?" for column in EVENT_IDENTITY_COLUMNS)
 
 
-def event_identity(event: dict) -> tuple[str, str, str, str]:
+class EventIdentity(NamedTuple):
+    """The named, tuple-compatible identity carried through writer paths."""
+
+    host_key: str
+    profile_key: str
+    provider: str
+    event_key: str
+
+
+class EventScope(NamedTuple):
+    """The provider scope shared by source-key reconciliation queries."""
+
+    host_key: str
+    profile_key: str
+    provider: str
+
+
+def event_identity(event: dict) -> EventIdentity:
     """The identity every event write and every dirty key is keyed on (§4).
 
     `profile_key` is required. A Codex event that quietly took the default
@@ -769,7 +930,7 @@ def event_identity(event: dict) -> tuple[str, str, str, str]:
     which is the defect this schema exists to remove. `host_key` defaults to the
     local host until the host registry of Stage B gives it other values.
     """
-    return (
+    return EventIdentity(
         str(event.get("host_key") or LOCAL_HOST_KEY),
         str(event["profile_key"]),
         str(event["provider"]),
@@ -795,7 +956,7 @@ class Unibase:
         if getattr(self._local, "transaction", None) is not None:
             yield
             return
-        with OPERATION_LOCKS.acquire(f"source-transaction:{self.path}"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             connection = _connect(self.path)
             connection.execute("begin immediate")
             self._local.transaction = connection
@@ -822,6 +983,11 @@ class Unibase:
                         conn.execute(
                             "insert into app_settings(id, created_at, updated_at) values (1, ?, ?)",
                             (now, now),
+                        )
+                        conn.execute(
+                            "insert into hosts(host_key, display_name, is_local, created_at, updated_at)"
+                            " values (?, ?, 1, ?, ?)",
+                            (LOCAL_HOST_KEY, LOCAL_HOST_DISPLAY_NAME, now, now),
                         )
                         conn.execute(f"pragma user_version = {SCHEMA_VERSION}")
                         conn.commit()
@@ -1005,11 +1171,90 @@ class Unibase:
                     conn.commit()
                     version = 11
                 if version == 11:
+                    _create_verified_migration_backup(conn, self.path)
                     _migrate_11_to_12(conn)
+                if version == SCHEMA_VERSION:
+                    conn.execute("begin immediate")
+                    settings_columns = {row[1] for row in conn.execute("pragma table_info(app_settings)")}
+                    if "lifecycle_epoch" not in settings_columns:
+                        conn.execute(
+                            "alter table app_settings add column lifecycle_epoch integer not null default 0"
+                        )
+                    _ensure_host_registry_conn(conn)
+                    conn.commit()
 
     def settings(self) -> dict:
         with self.connect(readonly=True) as conn:
             row = conn.execute("select * from app_settings where id = 1").fetchone()
+        return dict(row)
+
+    def lifecycle_epoch(self) -> int:
+        return int(self.settings().get("lifecycle_epoch", 0))
+
+    def advance_lifecycle_epoch(self) -> int:
+        """Invalidate queued host work at an explicit lifecycle boundary."""
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            conn.execute(
+                "update app_settings set lifecycle_epoch = lifecycle_epoch + 1, updated_at = ? where id = 1",
+                (utc_now(),),
+            )
+            row = conn.execute("select lifecycle_epoch from app_settings where id = 1").fetchone()
+        return int(row[0])
+
+    def hosts(self) -> list[dict]:
+        """Return sanitized host registry rows and lightweight index state."""
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                """
+                select h.*,
+                       (select count(*) from sources s where s.host_key = h.host_key) source_count,
+                       (select count(*) from sources s where s.host_key = h.host_key and s.enabled = 1) enabled_source_count,
+                       (select count(*) from sources s where s.host_key = h.host_key and s.stale = 1) stale_source_count,
+                       (select max(s.last_successful_scan) from sources s where s.host_key = h.host_key) last_successful_scan,
+                       (select count(*) from active_events a where a.host_key = h.host_key) active_event_count
+                from hosts h
+                order by h.is_local desc, lower(h.display_name), h.host_key
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def ensure_host(self, host_key: str, display_name: str | None = None) -> dict:
+        """Register one host without changing its immutable key."""
+        host_key = validate_host_key(host_key)
+        fallback = LOCAL_HOST_DISPLAY_NAME if host_key == LOCAL_HOST_KEY else f"Host {host_key[:8]}"
+        label = safe_display_label(display_name, fallback)
+        is_local = int(host_key == LOCAL_HOST_KEY)
+        now = utc_now()
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            conn.execute(
+                """
+                insert into hosts(host_key, display_name, is_local, created_at, updated_at)
+                values (?, ?, ?, ?, ?)
+                on conflict(host_key) do nothing
+                """,
+                (host_key, label, is_local, now, now),
+            )
+            row = conn.execute("select * from hosts where host_key = ?", (host_key,)).fetchone()
+        return dict(row)
+
+    def create_host(self, display_name: str, host_key: str | None = None) -> dict:
+        """Create a host with an opaque generated key, or register a supplied one."""
+        candidate = validate_host_key(host_key) if host_key is not None else stable_id(
+            "metermesh", "host", os.urandom(32).hex()
+        )
+        return self.ensure_host(candidate, display_name)
+
+    def rename_host(self, host_key: str, display_name: str) -> dict:
+        host_key = validate_host_key(host_key)
+        label = safe_display_label(display_name, LOCAL_HOST_DISPLAY_NAME if host_key == LOCAL_HOST_KEY else f"Host {host_key[:8]}")
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            if conn.execute("select 1 from hosts where host_key = ?", (host_key,)).fetchone() is None:
+                raise ValueError("Unknown host")
+            conn.execute(
+                "update hosts set display_name = ?, updated_at = ? where host_key = ?",
+                (label, utc_now(), host_key),
+            )
+            row = conn.execute("select * from hosts where host_key = ?", (host_key,)).fetchone()
         return dict(row)
 
     def update_settings(
@@ -1017,20 +1262,19 @@ class Unibase:
         revision: int,
         ignore_codex_auto_review: bool,
     ) -> dict:
-        with OPERATION_LOCKS.acquire("settings"):
-            with self.connect() as conn:
-                conn.execute("begin immediate")
-                current = conn.execute("select revision from app_settings where id = 1").fetchone()
-                if int(current[0]) != revision:
-                    raise RevisionConflict("Settings changed since this draft was opened")
-                conn.execute(
-                    "update app_settings set revision = revision + 1, ignore_codex_auto_review = ?, ignore_failed_requests = 0, legacy_preference_migrated = 1, updated_at = ? where id = 1",
-                    (int(ignore_codex_auto_review), utc_now()),
-                )
-            return self.settings()
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            conn.execute("begin immediate")
+            current = conn.execute("select revision from app_settings where id = 1").fetchone()
+            if int(current[0]) != revision:
+                raise RevisionConflict("Settings changed since this draft was opened")
+            conn.execute(
+                "update app_settings set revision = revision + 1, ignore_codex_auto_review = ?, ignore_failed_requests = 0, legacy_preference_migrated = 1, updated_at = ? where id = 1",
+                (int(ignore_codex_auto_review), utc_now()),
+            )
+        return self.settings()
 
     def seed_legacy_preference(self, value: bool) -> dict:
-        with self.connect() as conn:
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
             conn.execute("begin immediate")
             row = conn.execute("select legacy_preference_migrated from app_settings where id = 1").fetchone()
             if not row[0]:
@@ -1055,7 +1299,7 @@ class Unibase:
         models: list[dict],
         non_working_weekdays: list[int] | None = None,
     ) -> dict:
-        with OPERATION_LOCKS.acquire("maintenance"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             if self.active_operation():
                 raise OperationConflict("A Unibase operation is already running")
             with self.connect() as conn:
@@ -1124,23 +1368,54 @@ class Unibase:
             result["_maintenance_required"] = maintenance_required
             return result
 
-    def register_source(self, source: DiscoveredSource) -> None:
+    def register_source(self, source: DiscoveredSource) -> str:
+        host_key = validate_host_key(source.host_key)
+        source_id = str(source.source_id)
         now = utc_now()
-        with self.connect() as conn:
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            conn.execute(
+                """
+                insert into hosts(host_key, display_name, is_local, created_at, updated_at)
+                values (?, ?, ?, ?, ?)
+                on conflict(host_key) do nothing
+                """,
+                (
+                    host_key,
+                    LOCAL_HOST_DISPLAY_NAME if host_key == LOCAL_HOST_KEY else f"Host {host_key[:8]}",
+                    int(host_key == LOCAL_HOST_KEY),
+                    now,
+                    now,
+                ),
+            )
+            # The natural identity is host-scoped and must win over a globally
+            # colliding source_id. This keeps a remote discovery from moving a
+            # local row to the remote root (or vice versa).
             previous = conn.execute(
                 """
                 select source_id, root_path, discovery_status, inventory_signature, stable_inventory_count, enabled
                 from sources
-                where source_id = ? or (host_key = ? and provider = ? and kind = ? and relative_name = ?)
-                order by source_id = ? desc
+                where host_key = ? and provider = ? and kind = ? and relative_name = ?
                 limit 1
                 """,
                 (
-                    source.source_id, source.host_key, source.provider, source.kind,
-                    source.relative_name, source.source_id,
+                    host_key, source.provider, source.kind, source.relative_name,
                 ),
             ).fetchone()
-            effective_source_id = previous["source_id"] if previous else source.source_id
+            if previous:
+                effective_source_id = str(previous["source_id"])
+            elif conn.execute("select 1 from sources where source_id = ?", (source_id,)).fetchone():
+                # Source IDs historically came from a global hash. Preserve the
+                # incoming ID when unused, but deterministically rekey a
+                # collision so both host-owned rows remain addressable.
+                attempt = 0
+                effective_source_id = stable_id("source", host_key, source_id)
+                while conn.execute(
+                    "select 1 from sources where source_id = ?", (effective_source_id,)
+                ).fetchone():
+                    attempt += 1
+                    effective_source_id = stable_id("source", host_key, source_id, attempt)
+            else:
+                effective_source_id = source_id
             stable_count = 0
             status = source.status
             if (
@@ -1179,7 +1454,7 @@ class Unibase:
                 """,
                 (
                     effective_source_id,
-                    source.host_key,
+                    host_key,
                     source.provider,
                     source.kind,
                     str(source.root_path),
@@ -1196,6 +1471,7 @@ class Unibase:
                     now,
                 ),
             )
+        return effective_source_id
 
     def codex_subtree_bindings(self, host_key: str = LOCAL_HOST_KEY) -> dict[str, dict]:
         """What each known subtree is accounted to, keyed by `subtree_key`.
@@ -1205,6 +1481,7 @@ class Unibase:
         may change it, which is what stops an ordinary refresh from splitting a
         profile halfway (§6 rule 4).
         """
+        host_key = validate_host_key(host_key)
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
                 "select * from codex_subtrees where host_key = ?", (host_key,)
@@ -1229,14 +1506,20 @@ class Unibase:
         subtree = parts[1]
         return candidate.get(subtree), subtree
 
-    def ensure_codex_subtree_fallbacks(self, source_id: str) -> None:
+    def ensure_codex_subtree_fallbacks(
+        self, source_id: str, host_key: str = LOCAL_HOST_KEY
+    ) -> None:
         """Register newly observed external keys as unresolved fallbacks."""
+        host_key = validate_host_key(host_key)
+        subtree_key_sql = CODEX_SUBTREE_KEY_SQL.format(path="relative_path")
+        subtree_key_valid_sql = CODEX_SUBTREE_KEY_VALID_SQL.format(path="relative_path")
         with self.connect() as conn:
             rows = conn.execute(
-                """
-                select distinct substr(relative_path, 10, instr(substr(relative_path, 10), ':') - 1) subtree_key
+                f"""
+                select distinct {subtree_key_sql} subtree_key
                 from source_files
                 where source_id = ? and relative_path like 'external:%'
+                  and {subtree_key_valid_sql}
                 """,
                 (source_id,),
             ).fetchall()
@@ -1248,7 +1531,7 @@ class Unibase:
                 ) values (?, ?, ?, ?, 0, ?)
                 """,
                 [
-                    (LOCAL_HOST_KEY, str(row["subtree_key"]), CODEX_DEFAULT_PROFILE_KEY,
+                    (host_key, str(row["subtree_key"]), CODEX_DEFAULT_PROFILE_KEY,
                      BINDING_FALLBACK_UNRESOLVED, now)
                     for row in rows if row["subtree_key"]
                 ],
@@ -1259,6 +1542,7 @@ class Unibase:
         conn: sqlite3.Connection,
         candidate: dict[str, str],
         host_key: str,
+        external_subtrees: set[str] | None = None,
     ) -> tuple[dict[str, dict], dict[int, tuple[str, str, str]], set[str], dict | None]:
         """Load the correction scope and reject stale or incomplete candidates."""
         registry = {
@@ -1285,20 +1569,27 @@ class Unibase:
             for relative, _, _ in source_files.values()
             if relative.startswith("external:") and len(relative.split(":")) == 3
         }
+        # A complete inventory can prove a subtree before its first source-file
+        # row is written.  This is the admission point for a newly discovered
+        # external rollout: it may enter the source registry only after the
+        # complete candidate names its opaque subtree.  Keep this set explicit
+        # so default-profile `file:` rows never create registry entries for the
+        # ordinary configured sessions directory.
+        relevant_subtrees.update(external_subtrees or set())
         if not relevant_subtrees:
             return registry, source_files, relevant_subtrees, {
-                "status": "no_relevant_subtrees", "changed": False,
+                "status": CODEX_BINDING_RESULT_NO_RELEVANT_SUBTREES, "changed": False,
             }
         for subtree in sorted(relevant_subtrees):
             target = candidate.get(subtree)
             if target is None:
                 return registry, source_files, relevant_subtrees, {
-                    "status": "unmapped", "changed": False, "subtree_key": subtree,
+                    "status": CODEX_BINDING_RESULT_UNMAPPED, "changed": False, "subtree_key": subtree,
                 }
             stored = registry.get(subtree)
             if stored and stored["binding_status"] == BINDING_PROVEN and stored["profile_key"] != target:
                 return registry, source_files, relevant_subtrees, {
-                    "status": "ambiguous", "changed": False, "subtree_key": subtree,
+                    "status": CODEX_BINDING_RESULT_AMBIGUOUS, "changed": False, "subtree_key": subtree,
                 }
         # This is the hot path for every ordinary refresh. Do not read all
         # Codex variants or rebuild the projection when the registry already
@@ -1309,7 +1600,7 @@ class Unibase:
             and registry[subtree]["profile_key"] == candidate[subtree]
             for subtree in relevant_subtrees
         ):
-            return registry, source_files, relevant_subtrees, {"status": "already_proven"}
+            return registry, source_files, relevant_subtrees, {"status": CODEX_BINDING_RESULT_ALREADY_PROVEN}
         return registry, source_files, relevant_subtrees, None
 
     def _plan_codex_profile_rebinding(
@@ -1339,21 +1630,29 @@ class Unibase:
             ).fetchall()
         ]
         occurrences_by_variant: dict[int, list[dict]] = {}
-        dirty: set[tuple[str, str, str, str]] = set()
+        dirty: set[EventIdentity] = set()
         for occurrence in occurrence_rows:
             variant_id = int(occurrence["event_variant_id"])
             variant = variants[variant_id]
             source_file_id = occurrence["source_file_id"]
             if source_file_id is None or int(source_file_id) not in source_files:
-                return {"status": "unmapped", "changed": False, "event_variant_id": variant_id}
+                return {
+                    "status": CODEX_BINDING_RESULT_UNMAPPED,
+                    "changed": False,
+                    "event_variant_id": variant_id,
+                }
             relative, provider, occurrence_host = source_files[int(source_file_id)]
             target, _ = self._codex_profile_for_source_file(relative, candidate)
             if provider != "codex" or occurrence_host != host_key or target is None:
-                return {"status": "unmapped", "changed": False, "event_variant_id": variant_id}
+                return {
+                    "status": CODEX_BINDING_RESULT_UNMAPPED,
+                    "changed": False,
+                    "event_variant_id": variant_id,
+                }
             occurrence["target_profile"] = target
             occurrences_by_variant.setdefault(variant_id, []).append(occurrence)
-            dirty.add((host_key, str(variant["profile_key"]), "codex", str(variant["event_key"])))
-            dirty.add((host_key, target, "codex", str(variant["event_key"])))
+            dirty.add(EventIdentity(host_key, str(variant["profile_key"]), "codex", str(variant["event_key"])))
+            dirty.add(EventIdentity(host_key, target, "codex", str(variant["event_key"])))
 
         groups: dict[tuple[str, str, str], set[int]] = {}
         for variant_id, occurrences in occurrences_by_variant.items():
@@ -1565,30 +1864,77 @@ class Unibase:
             (host_key,),
         )
 
+    @staticmethod
+    def _codex_invariant_witness(conn: sqlite3.Connection) -> dict[str, object]:
+        """Capture the immutable correction inputs and non-Codex accounting."""
+        return {
+            "source_files": [
+                tuple(row) for row in conn.execute(
+                    "select source_file_id, source_id, relative_path, file_kind, size, mtime_ns, "
+                    "complete_offset, content_hash, scan_generation, parser_version, "
+                    "schema_fingerprint, change_cursor from source_files order by source_file_id"
+                ).fetchall()
+            ],
+            "occurrence_provenance": [
+                tuple(row) for row in conn.execute(
+                    "select eo.source_id, eo.source_file_id, eo.scan_generation, ev.host_key, "
+                    "ev.provider, ev.event_key, ev.stream_key, ev.timestamp_utc, ev.occurred_at, "
+                    "ev.model, ev.native_provider_id, ev.semantics, ev.classification, "
+                    "ev.input_tokens, ev.cache_read_tokens, ev.cache_write_tokens, "
+                    "ev.output_tokens, ev.reasoning_tokens, ev.cost_usd, ev.cost_kind, "
+                    "ev.failed, ev.payload_hash "
+                    "from event_occurrences eo join event_variants ev "
+                    "on ev.event_variant_id = eo.event_variant_id "
+                    "order by eo.source_id, eo.source_file_id, eo.scan_generation, "
+                    "ev.provider, ev.event_key, ev.payload_hash"
+                ).fetchall()
+            ],
+            "non_codex": {
+                table: [
+                    tuple(row) for row in conn.execute(
+                        f"select * from {table} where provider != 'codex' order by rowid"
+                    ).fetchall()
+                ]
+                for table in ("event_variants", "canonical_events", "active_events")
+            },
+        }
+
     def apply_codex_profile_bindings(
         self,
         candidate: dict[str, str],
         host_key: str = LOCAL_HOST_KEY,
+        external_subtrees: set[str] | None = None,
     ) -> dict[str, object]:
         """Prove a complete Codex mapping and correct indexed rows atomically."""
+        host_key = validate_host_key(host_key)
         candidate = {str(key): str(value) for key, value in candidate.items() if key and value}
+        external_subtrees = {
+            str(value) for value in (external_subtrees or set()) if value
+        }
         with self.source_transaction():
             conn = self.connect()
             registry, source_files, relevant_subtrees, context_status = self._codex_correction_context(
-                conn, candidate, host_key
+                conn, candidate, host_key, external_subtrees
             )
             if context_status:
-                if context_status["status"] != "already_proven":
+                if context_status["status"] != CODEX_BINDING_RESULT_ALREADY_PROVEN:
                     return context_status
                 revision = int(conn.execute(
                     "select binding_revision from app_settings where id = 1"
                 ).fetchone()[0])
                 return {
-                    "status": "proven",
+                    "status": CODEX_BINDING_RESULT_PROVEN,
                     "changed": False,
                     "binding_revision": revision,
                     "subtrees": len(relevant_subtrees),
                 }
+
+            # §5 is a relational correction over already-indexed data.  Keep
+            # immutable provenance and accounting witnesses so a programming
+            # error that drops or rewrites an occurrence aborts the whole
+            # transaction instead of publishing a plausible-looking partial
+            # split.
+            invariant_before = self._codex_invariant_witness(conn)
 
             plan = self._plan_codex_profile_rebinding(conn, candidate, source_files, host_key)
             if plan["status"]:
@@ -1630,29 +1976,38 @@ class Unibase:
                 )
             if plan["dirty"]:
                 self.rebuild_active_events(plan["dirty"])
+            invariant_after = self._codex_invariant_witness(conn)
+            if invariant_before != invariant_after:
+                raise RuntimeError("Codex profile correction changed committed provenance or non-Codex accounting")
             violations = conn.execute("pragma foreign_key_check").fetchall()
             if violations:
                 raise RuntimeError(f"Codex profile correction left {len(violations)} foreign key violations")
             return {
-                "status": "proven",
+                "status": CODEX_BINDING_RESULT_PROVEN,
                 "changed": bool(plan["dirty"] or changed_bindings),
                 "binding_revision": new_revision,
                 "subtrees": len(relevant_subtrees),
             }
 
-    def sources(self, provider: str | None = None) -> list[dict]:
+    def sources(self, provider: str | None = None, host_key: str | None = None) -> list[dict]:
         with self.connect(readonly=True) as conn:
             sql = "select * from sources"
-            params: tuple[str, ...] = ()
+            clauses = []
+            params: list[str] = []
             if provider:
-                sql += " where provider = ?"
-                params = (provider,)
+                clauses.append("provider = ?")
+                params.append(provider)
+            if host_key:
+                clauses.append("host_key = ?")
+                params.append(validate_host_key(host_key))
+            if clauses:
+                sql += " where " + " and ".join(clauses)
             sql += " order by provider, priority desc, coalesce(snapshot_date, '') desc, source_id"
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
     def set_source_enabled(self, source_id: str, enabled: bool) -> None:
-        with OPERATION_LOCKS.acquire(f"source:{source_id}"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             with self.connect() as conn:
                 row = conn.execute("select kind from sources where source_id = ?", (source_id,)).fetchone()
                 if row is None:
@@ -1744,7 +2099,7 @@ class Unibase:
             conn.execute("delete from event_occurrences where source_file_id = ?", (source_file_id,))
 
     def clear_source_event_occurrences(
-        self, source_id: str, identity: tuple[str, str, str, str]
+        self, source_id: str, identity: EventIdentity
     ) -> None:
         with self.connect() as conn:
             conn.execute(
@@ -1758,8 +2113,9 @@ class Unibase:
             )
 
     def reconcile_source_event_keys(
-        self, source_id: str, host_key: str, profile_key: str, provider: str, active_event_keys: set[str]
+        self, source_id: str, scope: EventScope, active_event_keys: set[str]
     ) -> None:
+        host_key, profile_key, provider = scope
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -1786,6 +2142,21 @@ class Unibase:
         with self.connect() as conn:
             return self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
 
+    @staticmethod
+    def _source_host_conn(conn: sqlite3.Connection, source_id: str) -> str:
+        row = conn.execute("select host_key from sources where source_id = ?", (source_id,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown source")
+        return validate_host_key(row[0])
+
+    @staticmethod
+    def _event_for_host(event: dict, host_key: str) -> dict:
+        if str(event.get("host_key") or LOCAL_HOST_KEY) == host_key:
+            return event
+        normalized = dict(event)
+        normalized["host_key"] = host_key
+        return normalized
+
     def _add_event_conn(
         self,
         conn: sqlite3.Connection,
@@ -1794,6 +2165,7 @@ class Unibase:
         event: dict,
         scan_generation: int,
     ) -> int:
+        event = self._event_for_host(event, self._source_host_conn(conn, source_id))
         host_key, profile_key, provider, event_key = event_identity(event)
         payload = {
             key: event.get(key)
@@ -1886,10 +2258,11 @@ class Unibase:
         source_file_id: int | None,
         events: Iterable[dict],
         scan_generation: int,
-    ) -> set[tuple[str, str, str, str]]:
-        event_list = list(events)
+    ) -> set[EventIdentity]:
         with self.connect() as conn:
             conn.execute("begin immediate")
+            host_key = self._source_host_conn(conn, source_id)
+            event_list = [self._event_for_host(event, host_key) for event in events]
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
         return {event_identity(event) for event in event_list}
@@ -1900,10 +2273,11 @@ class Unibase:
         source_file_id: int,
         events: Iterable[dict],
         scan_generation: int,
-    ) -> set[tuple[str, str, str, str]]:
-        event_list = list(events)
+    ) -> set[EventIdentity]:
         with self.connect() as conn:
             conn.execute("begin immediate")
+            host_key = self._source_host_conn(conn, source_id)
+            event_list = [self._event_for_host(event, host_key) for event in events]
             previous = conn.execute(
                 """
                 select distinct ev.host_key, ev.profile_key, ev.provider, ev.event_key
@@ -1916,7 +2290,7 @@ class Unibase:
             conn.execute("delete from event_occurrences where source_id = ? and source_file_id = ?", (source_id, source_file_id))
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        dirty = {tuple(str(value) for value in row) for row in previous}
+        dirty = {EventIdentity(*(str(value) for value in row)) for row in previous}
         dirty.update(event_identity(event) for event in event_list)
         return dirty
 
@@ -1924,17 +2298,17 @@ class Unibase:
         self,
         source_id: str,
         source_file_id: int,
-        host_key: str,
-        profile_key: str,
-        provider: str,
+        scope: EventScope,
         events: Iterable[dict],
         active_event_keys: set[str],
         scan_generation: int,
-    ) -> set[tuple[str, str, str, str]]:
-        event_list = list(events)
-        updated_keys = {str(event["event_key"]) for event in event_list}
+    ) -> set[EventIdentity]:
+        host_key, profile_key, provider = scope
         with self.connect() as conn:
             conn.execute("begin immediate")
+            host_key = self._source_host_conn(conn, source_id)
+            event_list = [self._event_for_host(event, host_key) for event in events]
+            updated_keys = {str(event["event_key"]) for event in event_list}
             existing = conn.execute(
                 """
                 select distinct ev.event_key
@@ -1958,7 +2332,7 @@ class Unibase:
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
         return {
-            (host_key, profile_key, provider, str(event_key))
+            EventIdentity(host_key, profile_key, provider, str(event_key))
             for event_key in keys_to_remove | updated_keys
         }
 
@@ -1983,7 +2357,7 @@ class Unibase:
         seen_paths: Iterable[str],
         *,
         rebuild_active: bool = True,
-        dirty_event_keys: Iterable[tuple[str, str, str, str]] = (),
+        dirty_event_keys: Iterable[EventIdentity] = (),
         complete: bool = True,
     ) -> bool:
         seen = set(seen_paths)
@@ -1998,7 +2372,7 @@ class Unibase:
                 if complete and row["relative_path"] not in seen:
                     removed = True
                     dirty.update(
-                        tuple(str(value) for value in event)
+                        EventIdentity(*(str(value) for value in event))
                         for event in conn.execute(
                             """
                             select distinct ev.host_key, ev.profile_key, ev.provider, ev.event_key
@@ -2034,14 +2408,14 @@ class Unibase:
                 (sanitize_error(error), utc_now(), source_id),
             )
 
-    def rebuild_active_events(self, event_keys: Iterable[tuple[str, str, str, str]] | None = None) -> int:
+    def rebuild_active_events(self, event_keys: Iterable[EventIdentity] | None = None) -> int:
         dirty = None if event_keys is None else set(event_keys)
         if dirty == set():
             return int(self.settings()["generation"])
         identity_columns = ", ".join(EVENT_IDENTITY_COLUMNS)
         dirty_join = " and ".join(f"dirty.{column} = ev.{column}" for column in EVENT_IDENTITY_COLUMNS)
         winner_join = " and ".join(f"canonical.{column} = winner.{column}" for column in EVENT_IDENTITY_COLUMNS)
-        with OPERATION_LOCKS.acquire("active-events"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), OPERATION_LOCKS.acquire("active-events"):
             with self.connect() as conn:
                 conn.execute("begin immediate")
                 generation = int(conn.execute("select generation from app_settings where id = 1").fetchone()[0]) + 1
@@ -2173,7 +2547,8 @@ class Unibase:
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
-    def source_event_keys(self, source_id: str, host_key: str, profile_key: str, provider: str) -> set[str]:
+    def source_event_keys(self, source_id: str, scope: EventScope) -> set[str]:
+        host_key, profile_key, provider = scope
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
                 """
@@ -2186,37 +2561,167 @@ class Unibase:
             ).fetchall()
         return {str(row["event_key"]) for row in rows}
 
-    def reset(self, *, allow_active_operation: bool = False) -> None:
-        with OPERATION_LOCKS.acquire("maintenance"):
+    def codex_external_history_is_proven(self, source_id: str, host_key: str = LOCAL_HOST_KEY) -> bool:
+        """Whether retained external Codex rows have committed profile bindings.
+
+        Full reindex may proceed with an unavailable state inventory only when
+        it can retain an already-proven external projection.  A fresh or
+        fallback-only database must still reject that operation rather than
+        presenting an incomplete inventory as an empty source.
+        """
+        host_key = validate_host_key(host_key)
+        subtree_key_sql = CODEX_SUBTREE_KEY_SQL.format(path="sf.relative_path")
+        subtree_key_valid_sql = CODEX_SUBTREE_KEY_VALID_SQL.format(path="sf.relative_path")
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                f"""
+                select distinct
+                    {subtree_key_sql} subtree_key,
+                    coalesce(cs.binding_status, '') binding_status
+                from source_files sf
+                join sources s on s.source_id = sf.source_id
+                left join codex_subtrees cs
+                  on cs.host_key = s.host_key
+                 and cs.subtree_key = {subtree_key_sql}
+                where sf.source_id = ?
+                  and s.host_key = ?
+                  and s.provider = 'codex'
+                  and sf.relative_path like 'external:%'
+                  and {subtree_key_valid_sql}
+                """,
+                (source_id, host_key),
+            ).fetchall()
+        return bool(rows) and all(row["binding_status"] == BINDING_PROVEN for row in rows)
+
+    def reset(
+        self,
+        *,
+        allow_active_operation: bool = False,
+        preserve_proven_codex: bool = False,
+        advance_lifecycle_epoch: bool = True,
+    ) -> None:
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             if not allow_active_operation and self.active_operation():
                 raise OperationConflict("A Unibase operation is already running")
             with self.connect() as conn:
                 conn.execute("begin immediate")
-                for table in (
-                    "active_events", "diagnostic_events", "record_occurrences", "record_variants",
-                    "event_occurrences", "canonical_events", "event_variants", "logical_streams",
-                    "content_blobs", "source_files",
-                ):
-                    conn.execute(f"delete from {table}")
+                if preserve_proven_codex:
+                    subtree_key_sql = CODEX_SUBTREE_KEY_SQL.format(path="sf.relative_path")
+                    subtree_key_valid_sql = CODEX_SUBTREE_KEY_VALID_SQL.format(path="sf.relative_path")
+                    conn.execute("drop table if exists temp.preserved_codex_source_files")
+                    conn.execute(
+                        f"""
+                        create temp table preserved_codex_source_files as
+                        select distinct sf.source_file_id
+                        from source_files sf
+                        join sources s on s.source_id = sf.source_id
+                        join codex_subtrees cs
+                          on cs.host_key = s.host_key
+                         and cs.subtree_key = {subtree_key_sql}
+                        where s.provider = 'codex'
+                          and sf.relative_path like 'external:%'
+                          and {subtree_key_valid_sql}
+                          and cs.binding_status = ?
+                        """,
+                        (BINDING_PROVEN,),
+                    )
+                    # Active rows and canonical selections are derived data;
+                    # clear them first, then retain only occurrence-backed
+                    # rows belonging to a proven external file.  The final
+                    # full projection rebuild in reset_worker makes the
+                    # retained history active again after all sources import.
+                    conn.execute("delete from active_events")
+                    conn.execute("update canonical_events set selected_variant_id = null, conflict_state = 'clean'")
+                    conn.execute("delete from diagnostic_events")
+                    conn.execute("delete from record_occurrences")
+                    conn.execute("delete from record_variants")
+                    conn.execute(
+                        "delete from event_occurrences where source_file_id is null"
+                        " or source_file_id not in (select source_file_id from temp.preserved_codex_source_files)"
+                    )
+                    conn.execute(
+                        "delete from source_files where source_file_id not in (select source_file_id from temp.preserved_codex_source_files)"
+                    )
+                    conn.execute(
+                        """
+                        delete from event_variants
+                        where not exists (
+                            select 1 from event_occurrences
+                            where event_occurrences.event_variant_id = event_variants.event_variant_id
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        delete from canonical_events
+                        where not exists (
+                            select 1
+                            from event_variants ev
+                            join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
+                            where ev.host_key = canonical_events.host_key
+                              and ev.profile_key = canonical_events.profile_key
+                              and ev.provider = canonical_events.provider
+                              and ev.event_key = canonical_events.event_key
+                        )
+                        """
+                    )
+                    conn.execute("delete from logical_streams")
+                    # Keep the content-cache metadata for retained source
+                    # checkpoints.  Only blobs no longer referenced by any
+                    # retained source file are safe to collect.
+                    conn.execute(
+                        """
+                        delete from content_blobs
+                        where not exists (
+                            select 1 from source_files sf
+                            where sf.content_hash = content_blobs.sha256
+                              and sf.size = content_blobs.size
+                        )
+                        """
+                    )
+                else:
+                    for table in (
+                        "active_events", "diagnostic_events", "record_occurrences", "record_variants",
+                        "event_occurrences", "canonical_events", "event_variants", "logical_streams",
+                        "content_blobs", "source_files",
+                    ):
+                        conn.execute(f"delete from {table}")
                 conn.execute("update sources set discovery_status = 'not_indexed', stale = 0, last_successful_generation = null, file_count = 0, event_count = 0, last_successful_scan = null, error = null")
-                conn.execute("update app_settings set generation = generation + 1, state = 'reset_empty', updated_at = ? where id = 1", (utc_now(),))
+                conn.execute(
+                    "update app_settings set generation = generation + 1, "
+                    "lifecycle_epoch = lifecycle_epoch + ?, state = 'reset_empty', updated_at = ? where id = 1",
+                    (int(advance_lifecycle_epoch), utc_now()),
+                )
 
     def integrity_check(self) -> bool:
         with self.connect(readonly=True) as conn:
             return conn.execute("pragma integrity_check").fetchone()[0] == "ok"
 
-    def create_operation(self, kind: str) -> str:
+    def create_operation(
+        self, kind: str, *, return_lifecycle_epoch: bool = False
+    ) -> str | tuple[str, int]:
         operation_id = stable_id(kind, utc_now(), threading.get_ident())
         now = utc_now()
-        with OPERATION_LOCKS.acquire("maintenance"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             with self.connect() as conn:
                 conn.execute("begin immediate")
                 if conn.execute("select 1 from operations where state in ('queued', 'running') limit 1").fetchone():
                     raise OperationConflict("A Unibase operation is already running")
+                lifecycle_epoch = int(
+                    conn.execute("select lifecycle_epoch from app_settings where id = 1").fetchone()[0]
+                )
+                if kind in {"reset", "resync"}:
+                    conn.execute(
+                        "update app_settings set lifecycle_epoch = lifecycle_epoch + 1, updated_at = ? where id = 1",
+                        (now,),
+                    )
+                    lifecycle_epoch += 1
                 conn.execute(
                     "insert into operations(operation_id, kind, state, created_at, updated_at) values (?, ?, 'queued', ?, ?)",
                     (operation_id, kind, now, now),
                 )
+        if return_lifecycle_epoch:
+            return operation_id, lifecycle_epoch
         return operation_id
 
     def recover_interrupted_operations(self) -> None:
