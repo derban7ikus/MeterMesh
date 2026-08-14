@@ -13,16 +13,65 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, NamedTuple
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode")
+MIGRATION_BACKUP_SUFFIX = ".pre-migration-11.bak"
+
+# Identity dimensions of schema 12 (docs/multihost-handoff.md §3, §4).
+#
+# `host_key` names the machine an event was observed on. It holds LOCAL_HOST_KEY
+# for everything this process indexes itself; Stage B gives it other values.
+#
+# `profile_key` names the accounting and deduplication scope. For Codex it spans
+# both the `sessions` and the `archived_sessions` directory of one profile. For
+# Claude and OpenCode it is a provider-specific deterministic sentinel: those
+# providers have one profile, and a nullable column would silently stop
+# deduplicating them, because SQLite treats every NULL in a UNIQUE index as
+# distinct.
+LOCAL_HOST_KEY = "local"
+ALL_HOST_KEY = "all"
+LOCAL_HOST_DISPLAY_NAME = "This device"
+CODEX_DEFAULT_PROFILE_KEY = "codex:default"
+CLAUDE_PROFILE_KEY = "claude:default"
+OPENCODE_PROFILE_KEY = "opencode:default"
+DEFAULT_PROFILE_KEYS = {
+    "codex": CODEX_DEFAULT_PROFILE_KEY,
+    "claude": CLAUDE_PROFILE_KEY,
+    "opencode": OPENCODE_PROFILE_KEY,
+}
+
+# A Codex subtree binding is either a compatibility fallback carried over from
+# schema 11 or a mapping proven from a complete state_5.sqlite inventory. A
+# sentinel alone cannot tell the two apart, and the §6 lifecycle rules depend on
+# the difference.
+BINDING_FALLBACK_UNRESOLVED = "fallback_unresolved"
+BINDING_PROVEN = "proven"
+
+# Results returned by the transactional Codex profile-binding operation. Keep
+# these separate from the persisted binding-status values above: callers use
+# them to decide whether a candidate can be admitted, while the database
+# values describe the lifecycle of a registered subtree.
+CODEX_BINDING_RESULT_NO_RELEVANT_SUBTREES = "no_relevant_subtrees"
+CODEX_BINDING_RESULT_UNMAPPED = "unmapped"
+CODEX_BINDING_RESULT_AMBIGUOUS = "ambiguous"
+CODEX_BINDING_RESULT_ALREADY_PROVEN = "already_proven"
+CODEX_BINDING_RESULT_PROVEN = BINDING_PROVEN
+
+# `external:` is nine characters and SQLite's substr() positions are
+# one-based, so the opaque subtree begins at position ten. Keep the expression
+# in one place; callers substitute an appropriately qualified path column.
+CODEX_SUBTREE_KEY_SQL = "substr({path}, 10, instr(substr({path}, 10), ':') - 1)"
+CODEX_SUBTREE_KEY_VALID_SQL = "instr(substr({path}, 10), ':') > 1"
+
 SOURCE_PRIORITIES = {"live": 1000, "normalized_backup": 500, "legacy_backup": 400}
 SNAPSHOT_FORMAT = "metermesh-provider-snapshot"
 MAX_SAFE_ERROR_LENGTH = 240
 DEFAULT_NON_WORKING_WEEKDAYS = [5, 6]
+HOST_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
 
 
 def fnv1a32_utf8(value: str) -> int:
@@ -147,11 +196,25 @@ def stable_id(*parts: object) -> str:
     return digest[:24]
 
 
+def migration_backup_path(path: Path | str) -> Path:
+    """Return the durable pre-11-to-12 recovery copy for one Unibase."""
+    database_path = Path(path).expanduser()
+    return database_path.with_name(database_path.name + MIGRATION_BACKUP_SUFFIX)
+
+
 def safe_display_label(value: object, fallback: str) -> str:
     text = str(value or fallback).replace("\r", " ").replace("\n", " ").strip()
     if "/" in text or "\\" in text:
         text = text.replace("\\", "/").rstrip("/").split("/")[-1]
     return (text or fallback)[:120]
+
+
+def validate_host_key(value: object) -> str:
+    """Validate an opaque host key without allowing paths or query fragments."""
+    host_key = str(value or "").strip()
+    if host_key == ALL_HOST_KEY or not HOST_KEY_PATTERN.fullmatch(host_key):
+        raise ValueError("Invalid host key")
+    return host_key
 
 
 def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
@@ -170,6 +233,53 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return conn
 
 
+def _create_verified_migration_backup(conn: sqlite3.Connection, database_path: Path) -> Path:
+    """Create and verify the recovery copy before rebuilding schema 11 tables.
+
+    The temporary file is renamed only after SQLite's integrity and foreign-key
+    checks pass, so a failed backup can never be mistaken for a recovery point.
+    """
+    backup_path = migration_backup_path(database_path)
+    temporary_path = backup_path.with_name(f".{backup_path.name}.tmp")
+    temporary_path.unlink(missing_ok=True)
+    try:
+        destination = sqlite3.connect(temporary_path, timeout=30, check_same_thread=False)
+        try:
+            conn.backup(destination)
+            destination.commit()
+        finally:
+            destination.close()
+
+        with _connect(temporary_path, readonly=True) as verification:
+            integrity = verification.execute("pragma integrity_check").fetchone()
+            if integrity is None or str(integrity[0]).lower() != "ok":
+                raise RuntimeError("SQLite integrity check failed")
+            foreign_key_violations = verification.execute("pragma foreign_key_check").fetchall()
+            if foreign_key_violations:
+                raise RuntimeError(
+                    f"SQLite foreign-key check failed with {len(foreign_key_violations)} violation(s)"
+                )
+            if int(verification.execute("pragma user_version").fetchone()[0]) != 11:
+                raise RuntimeError("Migration backup has the wrong schema version")
+
+        with temporary_path.open("rb") as backup_file:
+            os.fsync(backup_file.fileno())
+        os.replace(temporary_path, backup_path)
+        try:
+            directory_fd = os.open(backup_path.parent, os.O_RDONLY)
+        except OSError:
+            directory_fd = None
+        if directory_fd is not None:
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        return backup_path
+    except Exception as exc:
+        temporary_path.unlink(missing_ok=True)
+        raise RuntimeError("Could not create and verify the pre-migration Unibase backup") from exc
+
+
 MIGRATION_1 = """
 create table app_settings (
     id integer primary key check (id = 1),
@@ -181,6 +291,8 @@ create table app_settings (
     legacy_preference_migrated integer not null default 0,
     non_working_weekdays text not null default '[5,6]',
     generation integer not null default 0,
+    binding_revision integer not null default 0,
+    lifecycle_epoch integer not null default 0,
     state text not null default 'ready',
     created_at text not null,
     updated_at text not null
@@ -198,8 +310,20 @@ create table known_models (
     color_slot integer
 );
 
+create table hosts (
+    host_key text primary key,
+    display_name text not null,
+    is_local integer not null default 0 check (is_local in (0, 1)),
+    created_at text not null,
+    updated_at text not null,
+    check ((host_key = 'local') = (is_local = 1))
+);
+
+create unique index one_local_host on hosts(is_local) where is_local = 1;
+
 create table sources (
     source_id text primary key,
+    host_key text not null,
     provider text not null check (provider in ('codex', 'claude', 'opencode')),
     kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
     root_path text not null,
@@ -220,7 +344,21 @@ create table sources (
     stable_inventory_count integer not null default 0,
     created_at text not null,
     updated_at text not null,
-    unique(provider, kind, relative_name)
+    unique(host_key, provider, kind, relative_name)
+);
+
+-- One physical `sessions` or `archived_sessions` directory maps to one Codex
+-- profile. `subtree_key` is the opaque namespace already stored inside
+-- `external:<subtree_key>:<file_key>` source-file keys. No discovered path is
+-- ever persisted here (§4).
+create table codex_subtrees (
+    host_key text not null,
+    subtree_key text not null,
+    profile_key text not null,
+    binding_status text not null check (binding_status in ('fallback_unresolved', 'proven')),
+    binding_revision integer not null default 0,
+    first_seen_at text not null,
+    primary key(host_key, subtree_key)
 );
 
 create table source_files (
@@ -252,12 +390,14 @@ create table content_blobs (
 
 create table logical_streams (
     stream_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
     provider text not null,
     stream_key text not null,
     model text,
     native_provider_id text,
     conflict_state text not null default 'clean',
-    unique(provider, stream_key)
+    unique(host_key, profile_key, provider, stream_key)
 );
 
 create table record_variants (
@@ -282,6 +422,8 @@ create table record_occurrences (
 
 create table event_variants (
     event_variant_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
     provider text not null,
     event_key text not null,
     stream_key text not null,
@@ -301,7 +443,7 @@ create table event_variants (
     failed integer not null default 0,
     payload_hash text not null,
     created_at text not null,
-    unique(provider, event_key, payload_hash)
+    unique(host_key, profile_key, provider, event_key, payload_hash)
 );
 
 create table event_occurrences (
@@ -314,11 +456,13 @@ create table event_occurrences (
 
 create table canonical_events (
     canonical_event_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
     provider text not null,
     event_key text not null,
     conflict_state text not null default 'clean',
     selected_variant_id integer references event_variants(event_variant_id),
-    unique(provider, event_key)
+    unique(host_key, profile_key, provider, event_key)
 );
 
 create index canonical_events_conflicts_provider
@@ -328,6 +472,8 @@ create table active_events (
     canonical_event_id integer primary key references canonical_events(canonical_event_id) on delete cascade,
     event_variant_id integer not null references event_variants(event_variant_id),
     generation integer not null,
+    host_key text not null,
+    profile_key text not null,
     provider text not null,
     event_key text not null,
     stream_key text not null,
@@ -380,6 +526,335 @@ on operations((1)) where state in ('queued', 'running');
 """
 
 
+# --- schema 11 -> 12 ---------------------------------------------------------
+#
+# Widening identity is a table rebuild, not a column add: a `unique(...)` table
+# constraint builds an implicit index that SQLite cannot drop. Each identity
+# table is therefore recreated with its schema 12 definition, refilled with
+# explicit surrogate IDs so every existing ID is preserved exactly, then
+# renamed into place. `event_occurrences` and `source_files` gain nothing; they
+# inherit host and profile through their parents (§4).
+#
+# The bodies below must stay identical to the ones in MIGRATION_1, so that a
+# migrated database and a freshly created one have the same layout.
+# `test_migration_11_to_12.py` asserts exactly that.
+
+_MIGRATION_12_TABLES = (
+    (
+        "sources",
+        """
+create table sources_new (
+    source_id text primary key,
+    host_key text not null,
+    provider text not null check (provider in ('codex', 'claude', 'opencode')),
+    kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
+    root_path text not null,
+    relative_name text not null,
+    label text not null,
+    enabled integer not null,
+    priority integer not null,
+    snapshot_id text,
+    snapshot_date text,
+    discovery_status text not null default 'not_indexed',
+    stale integer not null default 0,
+    last_successful_generation integer,
+    file_count integer not null default 0,
+    event_count integer not null default 0,
+    last_successful_scan text,
+    error text,
+    inventory_signature text,
+    stable_inventory_count integer not null default 0,
+    created_at text not null,
+    updated_at text not null,
+    unique(host_key, provider, kind, relative_name)
+)
+        """,
+        """
+insert into sources_new(
+    source_id, host_key, provider, kind, root_path, relative_name, label, enabled, priority,
+    snapshot_id, snapshot_date, discovery_status, stale, last_successful_generation, file_count,
+    event_count, last_successful_scan, error, inventory_signature, stable_inventory_count,
+    created_at, updated_at
+)
+select source_id, :host, provider, kind, root_path, relative_name, label, enabled, priority,
+       snapshot_id, snapshot_date, discovery_status, stale, last_successful_generation, file_count,
+       event_count, last_successful_scan, error, inventory_signature, stable_inventory_count,
+       created_at, updated_at
+from sources
+        """,
+        (),
+    ),
+    (
+        "logical_streams",
+        """
+create table logical_streams_new (
+    stream_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
+    provider text not null,
+    stream_key text not null,
+    model text,
+    native_provider_id text,
+    conflict_state text not null default 'clean',
+    unique(host_key, profile_key, provider, stream_key)
+)
+        """,
+        """
+insert into logical_streams_new(
+    stream_id, host_key, profile_key, provider, stream_key, model, native_provider_id, conflict_state
+)
+select stream_id, :host, {profile}, provider, stream_key, model, native_provider_id, conflict_state
+from logical_streams
+        """,
+        (),
+    ),
+    (
+        "event_variants",
+        """
+create table event_variants_new (
+    event_variant_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
+    provider text not null,
+    event_key text not null,
+    stream_key text not null,
+    timestamp_utc text not null,
+    occurred_at integer not null,
+    model text not null,
+    native_provider_id text,
+    semantics text not null,
+    classification text not null,
+    input_tokens integer not null default 0,
+    cache_read_tokens integer not null default 0,
+    cache_write_tokens integer not null default 0,
+    output_tokens integer not null default 0,
+    reasoning_tokens integer not null default 0,
+    cost_usd real,
+    cost_kind text not null default 'unavailable',
+    failed integer not null default 0,
+    payload_hash text not null,
+    created_at text not null,
+    unique(host_key, profile_key, provider, event_key, payload_hash)
+)
+        """,
+        """
+insert into event_variants_new(
+    event_variant_id, host_key, profile_key, provider, event_key, stream_key, timestamp_utc,
+    occurred_at, model, native_provider_id, semantics, classification, input_tokens,
+    cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind,
+    failed, payload_hash, created_at
+)
+select event_variant_id, :host, {profile}, provider, event_key, stream_key, timestamp_utc,
+       occurred_at, model, native_provider_id, semantics, classification, input_tokens,
+       cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind,
+       failed, payload_hash, created_at
+from event_variants
+        """,
+        (),
+    ),
+    (
+        "canonical_events",
+        """
+create table canonical_events_new (
+    canonical_event_id integer primary key,
+    host_key text not null,
+    profile_key text not null,
+    provider text not null,
+    event_key text not null,
+    conflict_state text not null default 'clean',
+    selected_variant_id integer references event_variants(event_variant_id),
+    unique(host_key, profile_key, provider, event_key)
+)
+        """,
+        """
+insert into canonical_events_new(
+    canonical_event_id, host_key, profile_key, provider, event_key, conflict_state, selected_variant_id
+)
+select canonical_event_id, :host, {profile}, provider, event_key, conflict_state, selected_variant_id
+from canonical_events
+        """,
+        (
+            "create index canonical_events_conflicts_provider"
+            " on canonical_events(provider) where conflict_state = 'conflict'",
+        ),
+    ),
+    (
+        "active_events",
+        """
+create table active_events_new (
+    canonical_event_id integer primary key references canonical_events(canonical_event_id) on delete cascade,
+    event_variant_id integer not null references event_variants(event_variant_id),
+    generation integer not null,
+    host_key text not null,
+    profile_key text not null,
+    provider text not null,
+    event_key text not null,
+    stream_key text not null,
+    timestamp_utc text not null,
+    occurred_at integer not null,
+    model text not null,
+    native_provider_id text,
+    semantics text not null,
+    classification text not null,
+    input_tokens integer not null,
+    cache_read_tokens integer not null,
+    cache_write_tokens integer not null,
+    output_tokens integer not null,
+    reasoning_tokens integer not null,
+    cost_usd real,
+    cost_kind text not null,
+    failed integer not null default 0
+)
+        """,
+        """
+insert into active_events_new(
+    canonical_event_id, event_variant_id, generation, host_key, profile_key, provider, event_key,
+    stream_key, timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
+    input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd,
+    cost_kind, failed
+)
+select canonical_event_id, event_variant_id, generation, :host, {profile}, provider, event_key,
+       stream_key, timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
+       input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd,
+       cost_kind, failed
+from active_events
+        """,
+        (
+            "create index active_events_provider_time"
+            " on active_events(provider, occurred_at desc, canonical_event_id desc)",
+            "create index active_events_provider_model_time on active_events(provider, model, occurred_at)",
+            "create index active_events_stream on active_events(provider, stream_key)",
+            "create index active_events_time on active_events(occurred_at desc, canonical_event_id desc)",
+        ),
+    ),
+)
+
+_MIGRATION_12_CODEX_SUBTREES = """
+create table if not exists codex_subtrees (
+    host_key text not null,
+    subtree_key text not null,
+    profile_key text not null,
+    binding_status text not null check (binding_status in ('fallback_unresolved', 'proven')),
+    binding_revision integer not null default 0,
+    first_seen_at text not null,
+    primary key(host_key, subtree_key)
+)
+"""
+
+_MIGRATION_12_HOSTS = """
+create table if not exists hosts (
+    host_key text primary key,
+    display_name text not null,
+    is_local integer not null default 0 check (is_local in (0, 1)),
+    created_at text not null,
+    updated_at text not null,
+    check ((host_key = 'local') = (is_local = 1))
+);
+create unique index if not exists one_local_host on hosts(is_local) where is_local = 1;
+"""
+
+
+def _ensure_host_registry_conn(conn: sqlite3.Connection) -> None:
+    """Ensure the Stage B registry exists and always has the local host."""
+    conn.execute(
+        """
+        create table if not exists hosts (
+            host_key text primary key,
+            display_name text not null,
+            is_local integer not null default 0 check (is_local in (0, 1)),
+            created_at text not null,
+            updated_at text not null,
+            check ((host_key = 'local') = (is_local = 1))
+        )
+        """
+    )
+    conn.execute("create unique index if not exists one_local_host on hosts(is_local) where is_local = 1")
+    now = utc_now()
+    conn.execute(
+        """
+        insert into hosts(host_key, display_name, is_local, created_at, updated_at)
+        values (?, ?, 1, ?, ?)
+        on conflict(host_key) do nothing
+        """,
+        (LOCAL_HOST_KEY, LOCAL_HOST_DISPLAY_NAME, now, now),
+    )
+
+# Every pre-existing `external:<subtree_key>:<file_key>` source-file key names a
+# subtree that already exists. The baseline binds all of them to the default
+# profile as an unresolved fallback, which is what keeps the schema 11
+# projection exactly unchanged (§6 rule 1).
+_MIGRATION_12_SEED_SUBTREES = f"""
+insert or ignore into codex_subtrees(
+    host_key, subtree_key, profile_key, binding_status, binding_revision, first_seen_at
+)
+select distinct :host,
+       {CODEX_SUBTREE_KEY_SQL.format(path="sf.relative_path")},
+       :profile, :status, 0, :now
+from source_files sf
+join sources s on s.source_id = sf.source_id
+where s.provider = 'codex' and sf.relative_path like 'external:%'
+  and {CODEX_SUBTREE_KEY_VALID_SQL.format(path="sf.relative_path")}
+"""
+
+
+def default_profile_case(column: str = "provider") -> str:
+    """SQL that maps a provider column to its default profile sentinel."""
+    branches = " ".join(
+        f"when '{provider}' then '{profile_key}'"
+        for provider, profile_key in DEFAULT_PROFILE_KEYS.items()
+    )
+    return f"case {column} {branches} else {column} || ':default' end"
+
+
+def _migrate_11_to_12(conn: sqlite3.Connection) -> None:
+    """Write the schema 12 baseline. It must move no number (§6 rule 1).
+
+    Every pre-existing row takes the local host and its provider's default
+    profile sentinel, so the schema 11 projection stays exactly as it was. The
+    proven split and merge of §5 is a later correction, not part of this step.
+    """
+    profile = default_profile_case()
+    parameters = {"host": LOCAL_HOST_KEY}
+    # `pragma foreign_keys` is a no-op inside a transaction, and connections
+    # open with it on, so it has to be turned off before the rebuild begins.
+    conn.execute("pragma foreign_keys = off")
+    try:
+        conn.execute("begin immediate")
+        for table, create_sql, copy_sql, indexes in _MIGRATION_12_TABLES:
+            conn.execute(create_sql.strip())
+            conn.execute(copy_sql.strip().format(profile=profile), parameters)
+            conn.execute(f"drop table {table}")
+            conn.execute(f"alter table {table}_new rename to {table}")
+            for index_sql in indexes:
+                conn.execute(index_sql)
+        columns = {row[1] for row in conn.execute("pragma table_info(app_settings)")}
+        if "binding_revision" not in columns:
+            conn.execute("alter table app_settings add column binding_revision integer not null default 0")
+        if "lifecycle_epoch" not in columns:
+            conn.execute("alter table app_settings add column lifecycle_epoch integer not null default 0")
+        _ensure_host_registry_conn(conn)
+        conn.execute(_MIGRATION_12_CODEX_SUBTREES.strip())
+        conn.execute(
+            _MIGRATION_12_SEED_SUBTREES.strip(),
+            {
+                "host": LOCAL_HOST_KEY,
+                "profile": CODEX_DEFAULT_PROFILE_KEY,
+                "status": BINDING_FALLBACK_UNRESOLVED,
+                "now": utc_now(),
+            },
+        )
+        violations = conn.execute("pragma foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(f"Schema 12 migration left {len(violations)} foreign key violations")
+        conn.execute("pragma user_version = 12")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("pragma foreign_keys = on")
+
+
 class OperationLocks:
     def __init__(self) -> None:
         self._guard = threading.Lock()
@@ -396,6 +871,17 @@ class OperationLocks:
 OPERATION_LOCKS = OperationLocks()
 
 
+def maintenance_lock_key(path: Path | str) -> str:
+    """Return the process-wide maintenance lock for one canonical database.
+
+    Every writer that can change a staged database's settings, registry, source
+    registry, or projection must use this same key.  A path-less lock lets a
+    Full reindex compare epochs and then lose a write in the gap before the
+    wholesale SQLite backup.
+    """
+    return f"maintenance:{Path(path).expanduser().resolve()}"
+
+
 @dataclass(frozen=True)
 class DiscoveredSource:
     source_id: str
@@ -410,6 +896,46 @@ class DiscoveredSource:
     snapshot_date: str | None
     status: str
     inventory_signature: str | None = None
+    host_key: str = LOCAL_HOST_KEY
+
+
+# The identity columns, in the order `event_identity()` reports them. Written
+# out once so no query can key on part of the tuple by accident.
+EVENT_IDENTITY_COLUMNS = ("host_key", "profile_key", "provider", "event_key")
+_EVENT_IDENTITY_MATCH = " and ".join(f"{column} = ?" for column in EVENT_IDENTITY_COLUMNS)
+
+
+class EventIdentity(NamedTuple):
+    """The named, tuple-compatible identity carried through writer paths."""
+
+    host_key: str
+    profile_key: str
+    provider: str
+    event_key: str
+
+
+class EventScope(NamedTuple):
+    """The provider scope shared by source-key reconciliation queries."""
+
+    host_key: str
+    profile_key: str
+    provider: str
+
+
+def event_identity(event: dict) -> EventIdentity:
+    """The identity every event write and every dirty key is keyed on (§4).
+
+    `profile_key` is required. A Codex event that quietly took the default
+    profile because a caller forgot to name one would merge two profiles again,
+    which is the defect this schema exists to remove. `host_key` defaults to the
+    local host until the host registry of Stage B gives it other values.
+    """
+    return EventIdentity(
+        str(event.get("host_key") or LOCAL_HOST_KEY),
+        str(event["profile_key"]),
+        str(event["provider"]),
+        str(event["event_key"]),
+    )
 
 
 class Unibase:
@@ -430,7 +956,7 @@ class Unibase:
         if getattr(self._local, "transaction", None) is not None:
             yield
             return
-        with OPERATION_LOCKS.acquire(f"source-transaction:{self.path}"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             connection = _connect(self.path)
             connection.execute("begin immediate")
             self._local.transaction = connection
@@ -457,6 +983,11 @@ class Unibase:
                         conn.execute(
                             "insert into app_settings(id, created_at, updated_at) values (1, ?, ?)",
                             (now, now),
+                        )
+                        conn.execute(
+                            "insert into hosts(host_key, display_name, is_local, created_at, updated_at)"
+                            " values (?, ?, 1, ?, ?)",
+                            (LOCAL_HOST_KEY, LOCAL_HOST_DISPLAY_NAME, now, now),
                         )
                         conn.execute(f"pragma user_version = {SCHEMA_VERSION}")
                         conn.commit()
@@ -638,10 +1169,92 @@ class Unibase:
                     conn.execute("update known_models set color_slot = null")
                     conn.execute("pragma user_version = 11")
                     conn.commit()
+                    version = 11
+                if version == 11:
+                    _create_verified_migration_backup(conn, self.path)
+                    _migrate_11_to_12(conn)
+                if version == SCHEMA_VERSION:
+                    conn.execute("begin immediate")
+                    settings_columns = {row[1] for row in conn.execute("pragma table_info(app_settings)")}
+                    if "lifecycle_epoch" not in settings_columns:
+                        conn.execute(
+                            "alter table app_settings add column lifecycle_epoch integer not null default 0"
+                        )
+                    _ensure_host_registry_conn(conn)
+                    conn.commit()
 
     def settings(self) -> dict:
         with self.connect(readonly=True) as conn:
             row = conn.execute("select * from app_settings where id = 1").fetchone()
+        return dict(row)
+
+    def lifecycle_epoch(self) -> int:
+        return int(self.settings().get("lifecycle_epoch", 0))
+
+    def advance_lifecycle_epoch(self) -> int:
+        """Invalidate queued host work at an explicit lifecycle boundary."""
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            conn.execute(
+                "update app_settings set lifecycle_epoch = lifecycle_epoch + 1, updated_at = ? where id = 1",
+                (utc_now(),),
+            )
+            row = conn.execute("select lifecycle_epoch from app_settings where id = 1").fetchone()
+        return int(row[0])
+
+    def hosts(self) -> list[dict]:
+        """Return sanitized host registry rows and lightweight index state."""
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                """
+                select h.*,
+                       (select count(*) from sources s where s.host_key = h.host_key) source_count,
+                       (select count(*) from sources s where s.host_key = h.host_key and s.enabled = 1) enabled_source_count,
+                       (select count(*) from sources s where s.host_key = h.host_key and s.stale = 1) stale_source_count,
+                       (select max(s.last_successful_scan) from sources s where s.host_key = h.host_key) last_successful_scan,
+                       (select count(*) from active_events a where a.host_key = h.host_key) active_event_count
+                from hosts h
+                order by h.is_local desc, lower(h.display_name), h.host_key
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def ensure_host(self, host_key: str, display_name: str | None = None) -> dict:
+        """Register one host without changing its immutable key."""
+        host_key = validate_host_key(host_key)
+        fallback = LOCAL_HOST_DISPLAY_NAME if host_key == LOCAL_HOST_KEY else f"Host {host_key[:8]}"
+        label = safe_display_label(display_name, fallback)
+        is_local = int(host_key == LOCAL_HOST_KEY)
+        now = utc_now()
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            conn.execute(
+                """
+                insert into hosts(host_key, display_name, is_local, created_at, updated_at)
+                values (?, ?, ?, ?, ?)
+                on conflict(host_key) do nothing
+                """,
+                (host_key, label, is_local, now, now),
+            )
+            row = conn.execute("select * from hosts where host_key = ?", (host_key,)).fetchone()
+        return dict(row)
+
+    def create_host(self, display_name: str, host_key: str | None = None) -> dict:
+        """Create a host with an opaque generated key, or register a supplied one."""
+        candidate = validate_host_key(host_key) if host_key is not None else stable_id(
+            "metermesh", "host", os.urandom(32).hex()
+        )
+        return self.ensure_host(candidate, display_name)
+
+    def rename_host(self, host_key: str, display_name: str) -> dict:
+        host_key = validate_host_key(host_key)
+        label = safe_display_label(display_name, LOCAL_HOST_DISPLAY_NAME if host_key == LOCAL_HOST_KEY else f"Host {host_key[:8]}")
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            if conn.execute("select 1 from hosts where host_key = ?", (host_key,)).fetchone() is None:
+                raise ValueError("Unknown host")
+            conn.execute(
+                "update hosts set display_name = ?, updated_at = ? where host_key = ?",
+                (label, utc_now(), host_key),
+            )
+            row = conn.execute("select * from hosts where host_key = ?", (host_key,)).fetchone()
         return dict(row)
 
     def update_settings(
@@ -649,20 +1262,19 @@ class Unibase:
         revision: int,
         ignore_codex_auto_review: bool,
     ) -> dict:
-        with OPERATION_LOCKS.acquire("settings"):
-            with self.connect() as conn:
-                conn.execute("begin immediate")
-                current = conn.execute("select revision from app_settings where id = 1").fetchone()
-                if int(current[0]) != revision:
-                    raise RevisionConflict("Settings changed since this draft was opened")
-                conn.execute(
-                    "update app_settings set revision = revision + 1, ignore_codex_auto_review = ?, ignore_failed_requests = 0, legacy_preference_migrated = 1, updated_at = ? where id = 1",
-                    (int(ignore_codex_auto_review), utc_now()),
-                )
-            return self.settings()
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            conn.execute("begin immediate")
+            current = conn.execute("select revision from app_settings where id = 1").fetchone()
+            if int(current[0]) != revision:
+                raise RevisionConflict("Settings changed since this draft was opened")
+            conn.execute(
+                "update app_settings set revision = revision + 1, ignore_codex_auto_review = ?, ignore_failed_requests = 0, legacy_preference_migrated = 1, updated_at = ? where id = 1",
+                (int(ignore_codex_auto_review), utc_now()),
+            )
+        return self.settings()
 
     def seed_legacy_preference(self, value: bool) -> dict:
-        with self.connect() as conn:
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
             conn.execute("begin immediate")
             row = conn.execute("select legacy_preference_migrated from app_settings where id = 1").fetchone()
             if not row[0]:
@@ -687,7 +1299,7 @@ class Unibase:
         models: list[dict],
         non_working_weekdays: list[int] | None = None,
     ) -> dict:
-        with OPERATION_LOCKS.acquire("maintenance"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             if self.active_operation():
                 raise OperationConflict("A Unibase operation is already running")
             with self.connect() as conn:
@@ -756,20 +1368,54 @@ class Unibase:
             result["_maintenance_required"] = maintenance_required
             return result
 
-    def register_source(self, source: DiscoveredSource) -> None:
+    def register_source(self, source: DiscoveredSource) -> str:
+        host_key = validate_host_key(source.host_key)
+        source_id = str(source.source_id)
         now = utc_now()
-        with self.connect() as conn:
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), self.connect() as conn:
+            conn.execute(
+                """
+                insert into hosts(host_key, display_name, is_local, created_at, updated_at)
+                values (?, ?, ?, ?, ?)
+                on conflict(host_key) do nothing
+                """,
+                (
+                    host_key,
+                    LOCAL_HOST_DISPLAY_NAME if host_key == LOCAL_HOST_KEY else f"Host {host_key[:8]}",
+                    int(host_key == LOCAL_HOST_KEY),
+                    now,
+                    now,
+                ),
+            )
+            # The natural identity is host-scoped and must win over a globally
+            # colliding source_id. This keeps a remote discovery from moving a
+            # local row to the remote root (or vice versa).
             previous = conn.execute(
                 """
                 select source_id, root_path, discovery_status, inventory_signature, stable_inventory_count, enabled
                 from sources
-                where source_id = ? or (provider = ? and kind = ? and relative_name = ?)
-                order by source_id = ? desc
+                where host_key = ? and provider = ? and kind = ? and relative_name = ?
                 limit 1
                 """,
-                (source.source_id, source.provider, source.kind, source.relative_name, source.source_id),
+                (
+                    host_key, source.provider, source.kind, source.relative_name,
+                ),
             ).fetchone()
-            effective_source_id = previous["source_id"] if previous else source.source_id
+            if previous:
+                effective_source_id = str(previous["source_id"])
+            elif conn.execute("select 1 from sources where source_id = ?", (source_id,)).fetchone():
+                # Source IDs historically came from a global hash. Preserve the
+                # incoming ID when unused, but deterministically rekey a
+                # collision so both host-owned rows remain addressable.
+                attempt = 0
+                effective_source_id = stable_id("source", host_key, source_id)
+                while conn.execute(
+                    "select 1 from sources where source_id = ?", (effective_source_id,)
+                ).fetchone():
+                    attempt += 1
+                    effective_source_id = stable_id("source", host_key, source_id, attempt)
+            else:
+                effective_source_id = source_id
             stable_count = 0
             status = source.status
             if (
@@ -790,10 +1436,10 @@ class Unibase:
             conn.execute(
                 """
                 insert into sources(
-                    source_id, provider, kind, root_path, relative_name, label, enabled, priority,
+                    source_id, host_key, provider, kind, root_path, relative_name, label, enabled, priority,
                     snapshot_id, snapshot_date, discovery_status, inventory_signature,
                     stable_inventory_count, created_at, updated_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict(source_id) do update set
                     root_path = excluded.root_path,
                     relative_name = excluded.relative_name,
@@ -808,6 +1454,7 @@ class Unibase:
                 """,
                 (
                     effective_source_id,
+                    host_key,
                     source.provider,
                     source.kind,
                     str(source.root_path),
@@ -824,20 +1471,543 @@ class Unibase:
                     now,
                 ),
             )
+        return effective_source_id
 
-    def sources(self, provider: str | None = None) -> list[dict]:
+    def codex_subtree_bindings(self, host_key: str = LOCAL_HOST_KEY) -> dict[str, dict]:
+        """What each known subtree is accounted to, keyed by `subtree_key`.
+
+        This registry, not the live `state_5.sqlite` inventory, decides which
+        profile a rollout is imported under. Only the proven correction of §5
+        may change it, which is what stops an ordinary refresh from splitting a
+        profile halfway (§6 rule 4).
+        """
+        host_key = validate_host_key(host_key)
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                "select * from codex_subtrees where host_key = ?", (host_key,)
+            ).fetchall()
+        return {str(row["subtree_key"]): dict(row) for row in rows}
+
+    def binding_revision(self) -> int:
+        """The monotonic epoch of proven bindings (§6 rule 3, §10)."""
+        with self.connect(readonly=True) as conn:
+            return int(conn.execute("select binding_revision from app_settings where id = 1").fetchone()[0])
+
+    @staticmethod
+    def _codex_profile_for_source_file(relative_path: str, candidate: dict[str, str]) -> tuple[str | None, str | None]:
+        """Return the candidate profile and subtree named by one Codex key."""
+        if relative_path.startswith("file:"):
+            return CODEX_DEFAULT_PROFILE_KEY, None
+        if not relative_path.startswith("external:"):
+            return None, None
+        parts = relative_path.split(":")
+        if len(parts) != 3 or not parts[1] or not parts[2]:
+            return None, None
+        subtree = parts[1]
+        return candidate.get(subtree), subtree
+
+    def ensure_codex_subtree_fallbacks(
+        self, source_id: str, host_key: str = LOCAL_HOST_KEY
+    ) -> None:
+        """Register newly observed external keys as unresolved fallbacks."""
+        host_key = validate_host_key(host_key)
+        subtree_key_sql = CODEX_SUBTREE_KEY_SQL.format(path="relative_path")
+        subtree_key_valid_sql = CODEX_SUBTREE_KEY_VALID_SQL.format(path="relative_path")
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                select distinct {subtree_key_sql} subtree_key
+                from source_files
+                where source_id = ? and relative_path like 'external:%'
+                  and {subtree_key_valid_sql}
+                """,
+                (source_id,),
+            ).fetchall()
+            now = utc_now()
+            conn.executemany(
+                """
+                insert or ignore into codex_subtrees(
+                    host_key, subtree_key, profile_key, binding_status, binding_revision, first_seen_at
+                ) values (?, ?, ?, ?, 0, ?)
+                """,
+                [
+                    (host_key, str(row["subtree_key"]), CODEX_DEFAULT_PROFILE_KEY,
+                     BINDING_FALLBACK_UNRESOLVED, now)
+                    for row in rows if row["subtree_key"]
+                ],
+            )
+
+    def _codex_correction_context(
+        self,
+        conn: sqlite3.Connection,
+        candidate: dict[str, str],
+        host_key: str,
+        external_subtrees: set[str] | None = None,
+    ) -> tuple[dict[str, dict], dict[int, tuple[str, str, str]], set[str], dict | None]:
+        """Load the correction scope and reject stale or incomplete candidates."""
+        registry = {
+            str(row["subtree_key"]): dict(row)
+            for row in conn.execute(
+                "select * from codex_subtrees where host_key = ?", (host_key,)
+            ).fetchall()
+        }
+        source_files = {
+            int(row["source_file_id"]): (
+                str(row["relative_path"]), str(row["provider"]), str(row["host_key"])
+            )
+            for row in conn.execute(
+                """
+                select sf.source_file_id, sf.relative_path, s.provider, s.host_key
+                from source_files sf join sources s on s.source_id = sf.source_id
+                where s.provider = 'codex' and s.host_key = ?
+                """,
+                (host_key,),
+            ).fetchall()
+        }
+        relevant_subtrees = {
+            relative.split(":")[1]
+            for relative, _, _ in source_files.values()
+            if relative.startswith("external:") and len(relative.split(":")) == 3
+        }
+        # A complete inventory can prove a subtree before its first source-file
+        # row is written.  This is the admission point for a newly discovered
+        # external rollout: it may enter the source registry only after the
+        # complete candidate names its opaque subtree.  Keep this set explicit
+        # so default-profile `file:` rows never create registry entries for the
+        # ordinary configured sessions directory.
+        relevant_subtrees.update(external_subtrees or set())
+        if not relevant_subtrees:
+            return registry, source_files, relevant_subtrees, {
+                "status": CODEX_BINDING_RESULT_NO_RELEVANT_SUBTREES, "changed": False,
+            }
+        for subtree in sorted(relevant_subtrees):
+            target = candidate.get(subtree)
+            if target is None:
+                return registry, source_files, relevant_subtrees, {
+                    "status": CODEX_BINDING_RESULT_UNMAPPED, "changed": False, "subtree_key": subtree,
+                }
+            stored = registry.get(subtree)
+            if stored and stored["binding_status"] == BINDING_PROVEN and stored["profile_key"] != target:
+                return registry, source_files, relevant_subtrees, {
+                    "status": CODEX_BINDING_RESULT_AMBIGUOUS, "changed": False, "subtree_key": subtree,
+                }
+        # This is the hot path for every ordinary refresh. Do not read all
+        # Codex variants or rebuild the projection when the registry already
+        # proves the candidate mapping.
+        if all(
+            registry.get(subtree)
+            and registry[subtree]["binding_status"] == BINDING_PROVEN
+            and registry[subtree]["profile_key"] == candidate[subtree]
+            for subtree in relevant_subtrees
+        ):
+            return registry, source_files, relevant_subtrees, {"status": CODEX_BINDING_RESULT_ALREADY_PROVEN}
+        return registry, source_files, relevant_subtrees, None
+
+    def _plan_codex_profile_rebinding(
+        self,
+        conn: sqlite3.Connection,
+        candidate: dict[str, str],
+        source_files: dict[int, tuple[str, str, str]],
+        host_key: str,
+    ) -> dict[str, object]:
+        """Validate occurrences and group them by target variant identity."""
+        variant_rows = [
+            dict(row) for row in conn.execute(
+                "select * from event_variants where host_key = ? and provider = 'codex'",
+                (host_key,),
+            ).fetchall()
+        ]
+        variants = {int(row["event_variant_id"]): row for row in variant_rows}
+        occurrence_rows = [
+            dict(row) for row in conn.execute(
+                """
+                select eo.event_variant_id, eo.source_id, eo.source_file_id, eo.scan_generation
+                from event_occurrences eo
+                join event_variants ev on ev.event_variant_id = eo.event_variant_id
+                where ev.host_key = ? and ev.provider = 'codex'
+                """,
+                (host_key,),
+            ).fetchall()
+        ]
+        occurrences_by_variant: dict[int, list[dict]] = {}
+        dirty: set[EventIdentity] = set()
+        for occurrence in occurrence_rows:
+            variant_id = int(occurrence["event_variant_id"])
+            variant = variants[variant_id]
+            source_file_id = occurrence["source_file_id"]
+            if source_file_id is None or int(source_file_id) not in source_files:
+                return {
+                    "status": CODEX_BINDING_RESULT_UNMAPPED,
+                    "changed": False,
+                    "event_variant_id": variant_id,
+                }
+            relative, provider, occurrence_host = source_files[int(source_file_id)]
+            target, _ = self._codex_profile_for_source_file(relative, candidate)
+            if provider != "codex" or occurrence_host != host_key or target is None:
+                return {
+                    "status": CODEX_BINDING_RESULT_UNMAPPED,
+                    "changed": False,
+                    "event_variant_id": variant_id,
+                }
+            occurrence["target_profile"] = target
+            occurrences_by_variant.setdefault(variant_id, []).append(occurrence)
+            dirty.add(EventIdentity(host_key, str(variant["profile_key"]), "codex", str(variant["event_key"])))
+            dirty.add(EventIdentity(host_key, target, "codex", str(variant["event_key"])))
+
+        groups: dict[tuple[str, str, str], set[int]] = {}
+        for variant_id, occurrences in occurrences_by_variant.items():
+            variant = variants[variant_id]
+            for occurrence in occurrences:
+                groups.setdefault(
+                    (
+                        str(variant["event_key"]), str(variant["payload_hash"]),
+                        str(occurrence["target_profile"]),
+                    ), set()
+                ).add(variant_id)
+        return {
+            "status": None,
+            "variants": variants,
+            "occurrences_by_variant": occurrences_by_variant,
+            "groups": groups,
+            "dirty": dirty,
+        }
+
+    def _rebind_codex_variants(
+        self,
+        conn: sqlite3.Connection,
+        plan: dict[str, object],
+        host_key: str,
+    ) -> None:
+        """Split variants, move occurrences, and remove rows left orphaned."""
+        variants = plan["variants"]
+        occurrences_by_variant = plan["occurrences_by_variant"]
+        groups = plan["groups"]
+        conn.execute("delete from active_events where host_key = ? and provider = 'codex'", (host_key,))
+        conn.execute(
+            "update canonical_events set selected_variant_id = null, conflict_state = 'clean'"
+            " where host_key = ? and provider = 'codex'",
+            (host_key,),
+        )
+
+        # §17.2 survivor rule: keep a row already carrying its target profile;
+        # otherwise reserve rows carrying another target before assigning the
+        # lowest unclaimed ID to the lexicographically smallest target group.
+        claimed: set[int] = set()
+        group_variant_ids: dict[tuple[str, str, str], int] = {}
+        for group in sorted(groups):
+            target = group[2]
+            old_ids = sorted(groups[group])
+            survivor = next(
+                (
+                    value for value in old_ids
+                    if value not in claimed and variants[value]["profile_key"] == target
+                ),
+                None,
+            )
+            if survivor is None:
+                target_profiles = {
+                    other_group[2]
+                    for other_group in groups
+                    if other_group[:2] == group[:2]
+                }
+                has_reserved_survivor = any(
+                    value not in claimed and variants[value]["profile_key"] in target_profiles
+                    for value in old_ids
+                )
+                if not has_reserved_survivor:
+                    survivor = next((value for value in old_ids if value not in claimed), None)
+            if survivor is not None:
+                claimed.add(survivor)
+                group_variant_ids[group] = survivor
+                continue
+            template = variants[old_ids[0]]
+            conn.execute(
+                """
+                insert into event_variants(
+                    host_key, profile_key, provider, event_key, stream_key, timestamp_utc, occurred_at,
+                    model, native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
+                    cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind, failed,
+                    payload_hash, created_at
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    host_key, target, "codex", template["event_key"], template["stream_key"],
+                    template["timestamp_utc"], template["occurred_at"], template["model"],
+                    template["native_provider_id"], template["semantics"], template["classification"],
+                    template["input_tokens"], template["cache_read_tokens"], template["cache_write_tokens"],
+                    template["output_tokens"], template["reasoning_tokens"], template["cost_usd"],
+                    template["cost_kind"], template["failed"], template["payload_hash"], template["created_at"],
+                ),
+            )
+            group_variant_ids[group] = int(conn.execute("select last_insert_rowid()").fetchone()[0])
+
+        for variant_id, occurrences in occurrences_by_variant.items():
+            variant = variants[variant_id]
+            for occurrence in occurrences:
+                group = (
+                    str(variant["event_key"]), str(variant["payload_hash"]),
+                    str(occurrence["target_profile"]),
+                )
+                target_variant_id = group_variant_ids[group]
+                if target_variant_id == variant_id:
+                    continue
+                conn.execute(
+                    """
+                    insert into event_occurrences(event_variant_id, source_id, source_file_id, scan_generation)
+                    values (?, ?, ?, ?)
+                    on conflict(event_variant_id, source_id, source_file_id)
+                    do update set scan_generation = excluded.scan_generation
+                    """,
+                    (
+                        target_variant_id, occurrence["source_id"], occurrence["source_file_id"],
+                        occurrence["scan_generation"],
+                    ),
+                )
+                conn.execute(
+                    "delete from event_occurrences where event_variant_id = ? and source_id = ? and source_file_id = ?",
+                    (variant_id, occurrence["source_id"], occurrence["source_file_id"]),
+                )
+        obsolete_variant_ids = set(variants) - set(group_variant_ids.values())
+        for variant_id in sorted(obsolete_variant_ids):
+            conn.execute("delete from event_occurrences where event_variant_id = ?", (variant_id,))
+        for group, variant_id in group_variant_ids.items():
+            if variant_id in variants and variants[variant_id]["profile_key"] != group[2]:
+                conn.execute(
+                    "update event_variants set profile_key = ? where event_variant_id = ?",
+                    (group[2], variant_id),
+                )
+        if obsolete_variant_ids:
+            conn.executemany(
+                "delete from event_variants where event_variant_id = ?",
+                [(value,) for value in sorted(obsolete_variant_ids)],
+            )
+
+    def _rebuild_codex_canonical_events(self, conn: sqlite3.Connection, host_key: str) -> None:
+        """Rebuild profile-aware canonical identities and collect orphans."""
+        canonical_rows = [
+            dict(row) for row in conn.execute(
+                "select * from canonical_events where host_key = ? and provider = 'codex'",
+                (host_key,),
+            ).fetchall()
+        ]
+        desired = [
+            tuple(row) for row in conn.execute(
+                """
+                select distinct ev.event_key, ev.profile_key
+                from event_variants ev join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
+                where ev.host_key = ? and ev.provider = 'codex'
+                """,
+                (host_key,),
+            ).fetchall()
+        ]
+        existing_by_event: dict[str, list[dict]] = {}
+        for row in canonical_rows:
+            existing_by_event.setdefault(str(row["event_key"]), []).append(row)
+        used_canonical_ids: set[int] = set()
+        desired_profiles_by_event: dict[str, set[str]] = {}
+        for event_key, profile_key in desired:
+            desired_profiles_by_event.setdefault(str(event_key), set()).add(str(profile_key))
+        for event_key, profile_key in sorted(desired):
+            rows = existing_by_event.get(str(event_key), [])
+            row = next(
+                (
+                    value for value in rows
+                    if int(value["canonical_event_id"]) not in used_canonical_ids
+                    and str(value["profile_key"]) == str(profile_key)
+                ),
+                None,
+            )
+            if row is None:
+                # §17.2 applies to canonical rows too: keep a row already on
+                # its target profile; otherwise reserve rows for other target
+                # profiles before giving the lowest unclaimed ID to the
+                # lexicographically smallest remaining profile.
+                has_reserved_survivor = any(
+                    int(value["canonical_event_id"]) not in used_canonical_ids
+                    and str(value["profile_key"]) in desired_profiles_by_event[str(event_key)]
+                    for value in rows
+                )
+                row = None if has_reserved_survivor else next(
+                    (
+                        value for value in rows
+                        if int(value["canonical_event_id"]) not in used_canonical_ids
+                    ),
+                    None,
+                )
+                if row is not None:
+                    conn.execute(
+                        "update canonical_events set profile_key = ? where canonical_event_id = ?",
+                        (profile_key, row["canonical_event_id"]),
+                    )
+                else:
+                    conn.execute(
+                        "insert into canonical_events(host_key, profile_key, provider, event_key) values (?, ?, ?, ?)",
+                        (host_key, profile_key, "codex", event_key),
+                    )
+                    row = {
+                        "canonical_event_id": conn.execute("select last_insert_rowid()").fetchone()[0]
+                    }
+            used_canonical_ids.add(int(row["canonical_event_id"]))
+        stale_canonical_ids = [
+            int(row["canonical_event_id"])
+            for row in canonical_rows
+            if int(row["canonical_event_id"]) not in used_canonical_ids
+        ]
+        if stale_canonical_ids:
+            conn.executemany(
+                "delete from canonical_events where canonical_event_id = ?",
+                [(value,) for value in stale_canonical_ids],
+            )
+        conn.execute(
+            "delete from event_variants where host_key = ? and provider = 'codex'"
+            " and not exists (select 1 from event_occurrences where event_occurrences.event_variant_id = event_variants.event_variant_id)",
+            (host_key,),
+        )
+
+    @staticmethod
+    def _codex_invariant_witness(conn: sqlite3.Connection) -> dict[str, object]:
+        """Capture the immutable correction inputs and non-Codex accounting."""
+        return {
+            "source_files": [
+                tuple(row) for row in conn.execute(
+                    "select source_file_id, source_id, relative_path, file_kind, size, mtime_ns, "
+                    "complete_offset, content_hash, scan_generation, parser_version, "
+                    "schema_fingerprint, change_cursor from source_files order by source_file_id"
+                ).fetchall()
+            ],
+            "occurrence_provenance": [
+                tuple(row) for row in conn.execute(
+                    "select eo.source_id, eo.source_file_id, eo.scan_generation, ev.host_key, "
+                    "ev.provider, ev.event_key, ev.stream_key, ev.timestamp_utc, ev.occurred_at, "
+                    "ev.model, ev.native_provider_id, ev.semantics, ev.classification, "
+                    "ev.input_tokens, ev.cache_read_tokens, ev.cache_write_tokens, "
+                    "ev.output_tokens, ev.reasoning_tokens, ev.cost_usd, ev.cost_kind, "
+                    "ev.failed, ev.payload_hash "
+                    "from event_occurrences eo join event_variants ev "
+                    "on ev.event_variant_id = eo.event_variant_id "
+                    "order by eo.source_id, eo.source_file_id, eo.scan_generation, "
+                    "ev.provider, ev.event_key, ev.payload_hash"
+                ).fetchall()
+            ],
+            "non_codex": {
+                table: [
+                    tuple(row) for row in conn.execute(
+                        f"select * from {table} where provider != 'codex' order by rowid"
+                    ).fetchall()
+                ]
+                for table in ("event_variants", "canonical_events", "active_events")
+            },
+        }
+
+    def apply_codex_profile_bindings(
+        self,
+        candidate: dict[str, str],
+        host_key: str = LOCAL_HOST_KEY,
+        external_subtrees: set[str] | None = None,
+    ) -> dict[str, object]:
+        """Prove a complete Codex mapping and correct indexed rows atomically."""
+        host_key = validate_host_key(host_key)
+        candidate = {str(key): str(value) for key, value in candidate.items() if key and value}
+        external_subtrees = {
+            str(value) for value in (external_subtrees or set()) if value
+        }
+        with self.source_transaction():
+            conn = self.connect()
+            registry, source_files, relevant_subtrees, context_status = self._codex_correction_context(
+                conn, candidate, host_key, external_subtrees
+            )
+            if context_status:
+                if context_status["status"] != CODEX_BINDING_RESULT_ALREADY_PROVEN:
+                    return context_status
+                revision = int(conn.execute(
+                    "select binding_revision from app_settings where id = 1"
+                ).fetchone()[0])
+                return {
+                    "status": CODEX_BINDING_RESULT_PROVEN,
+                    "changed": False,
+                    "binding_revision": revision,
+                    "subtrees": len(relevant_subtrees),
+                }
+
+            # §5 is a relational correction over already-indexed data.  Keep
+            # immutable provenance and accounting witnesses so a programming
+            # error that drops or rewrites an occurrence aborts the whole
+            # transaction instead of publishing a plausible-looking partial
+            # split.
+            invariant_before = self._codex_invariant_witness(conn)
+
+            plan = self._plan_codex_profile_rebinding(conn, candidate, source_files, host_key)
+            if plan["status"]:
+                return {
+                    key: value for key, value in plan.items()
+                    if key in {"status", "changed", "subtree_key", "event_variant_id"}
+                }
+
+            self._rebind_codex_variants(conn, plan, host_key)
+
+            self._rebuild_codex_canonical_events(conn, host_key)
+
+            revision = int(conn.execute("select binding_revision from app_settings where id = 1").fetchone()[0])
+            changed_bindings = any(
+                not registry.get(subtree)
+                or registry[subtree]["profile_key"] != candidate[subtree]
+                or registry[subtree]["binding_status"] != BINDING_PROVEN
+                for subtree in relevant_subtrees
+            )
+            new_revision = revision + 1 if changed_bindings else revision
+            now = utc_now()
+            for subtree in sorted(relevant_subtrees):
+                conn.execute(
+                    """
+                    insert into codex_subtrees(
+                        host_key, subtree_key, profile_key, binding_status, binding_revision, first_seen_at
+                    ) values (?, ?, ?, ?, ?, ?)
+                    on conflict(host_key, subtree_key) do update set
+                        profile_key = excluded.profile_key,
+                        binding_status = excluded.binding_status,
+                        binding_revision = excluded.binding_revision
+                    """,
+                    (host_key, subtree, candidate[subtree], BINDING_PROVEN, new_revision, now),
+                )
+            if changed_bindings:
+                conn.execute(
+                    "update app_settings set binding_revision = ?, updated_at = ? where id = 1",
+                    (new_revision, now),
+                )
+            if plan["dirty"]:
+                self.rebuild_active_events(plan["dirty"])
+            invariant_after = self._codex_invariant_witness(conn)
+            if invariant_before != invariant_after:
+                raise RuntimeError("Codex profile correction changed committed provenance or non-Codex accounting")
+            violations = conn.execute("pragma foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(f"Codex profile correction left {len(violations)} foreign key violations")
+            return {
+                "status": CODEX_BINDING_RESULT_PROVEN,
+                "changed": bool(plan["dirty"] or changed_bindings),
+                "binding_revision": new_revision,
+                "subtrees": len(relevant_subtrees),
+            }
+
+    def sources(self, provider: str | None = None, host_key: str | None = None) -> list[dict]:
         with self.connect(readonly=True) as conn:
             sql = "select * from sources"
-            params: tuple[str, ...] = ()
+            clauses = []
+            params: list[str] = []
             if provider:
-                sql += " where provider = ?"
-                params = (provider,)
+                clauses.append("provider = ?")
+                params.append(provider)
+            if host_key:
+                clauses.append("host_key = ?")
+                params.append(validate_host_key(host_key))
+            if clauses:
+                sql += " where " + " and ".join(clauses)
             sql += " order by provider, priority desc, coalesce(snapshot_date, '') desc, source_id"
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
     def set_source_enabled(self, source_id: str, enabled: bool) -> None:
-        with OPERATION_LOCKS.acquire(f"source:{source_id}"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             with self.connect() as conn:
                 row = conn.execute("select kind from sources where source_id = ?", (source_id,)).fetchone()
                 if row is None:
@@ -928,44 +2098,64 @@ class Unibase:
         with self.connect() as conn:
             conn.execute("delete from event_occurrences where source_file_id = ?", (source_file_id,))
 
-    def clear_source_event_occurrences(self, source_id: str, provider: str, event_key: str) -> None:
+    def clear_source_event_occurrences(
+        self, source_id: str, identity: EventIdentity
+    ) -> None:
         with self.connect() as conn:
             conn.execute(
-                """
+                f"""
                 delete from event_occurrences
                 where source_id = ? and event_variant_id in (
-                    select event_variant_id from event_variants where provider = ? and event_key = ?
+                    select event_variant_id from event_variants where {_EVENT_IDENTITY_MATCH}
                 )
                 """,
-                (source_id, provider, event_key),
+                (source_id, *identity),
             )
 
-    def reconcile_source_event_keys(self, source_id: str, provider: str, active_event_keys: set[str]) -> None:
+    def reconcile_source_event_keys(
+        self, source_id: str, scope: EventScope, active_event_keys: set[str]
+    ) -> None:
+        host_key, profile_key, provider = scope
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 select distinct ev.event_key
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
-                where eo.source_id = ? and ev.provider = ?
+                where eo.source_id = ? and ev.host_key = ? and ev.profile_key = ? and ev.provider = ?
                 """,
-                (source_id, provider),
+                (source_id, host_key, profile_key, provider),
             ).fetchall()
             for row in rows:
                 if row["event_key"] not in active_event_keys:
                     conn.execute(
-                        """
+                        f"""
                         delete from event_occurrences
                         where source_id = ? and event_variant_id in (
-                            select event_variant_id from event_variants where provider = ? and event_key = ?
+                            select event_variant_id from event_variants where {_EVENT_IDENTITY_MATCH}
                         )
                         """,
-                        (source_id, provider, row["event_key"]),
+                        (source_id, host_key, profile_key, provider, row["event_key"]),
                     )
 
     def add_event(self, source_id: str, source_file_id: int | None, event: dict, scan_generation: int) -> int:
         with self.connect() as conn:
             return self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
+
+    @staticmethod
+    def _source_host_conn(conn: sqlite3.Connection, source_id: str) -> str:
+        row = conn.execute("select host_key from sources where source_id = ?", (source_id,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown source")
+        return validate_host_key(row[0])
+
+    @staticmethod
+    def _event_for_host(event: dict, host_key: str) -> dict:
+        if str(event.get("host_key") or LOCAL_HOST_KEY) == host_key:
+            return event
+        normalized = dict(event)
+        normalized["host_key"] = host_key
+        return normalized
 
     def _add_event_conn(
         self,
@@ -975,8 +2165,8 @@ class Unibase:
         event: dict,
         scan_generation: int,
     ) -> int:
-        provider = str(event["provider"])
-        event_key = str(event["event_key"])
+        event = self._event_for_host(event, self._source_host_conn(conn, source_id))
+        host_key, profile_key, provider, event_key = event_identity(event)
         payload = {
             key: event.get(key)
             for key in (
@@ -1009,14 +2199,16 @@ class Unibase:
         conn.execute(
                 """
                 insert into event_variants(
-                    provider, event_key, stream_key, timestamp_utc, occurred_at, model,
+                    host_key, profile_key, provider, event_key, stream_key, timestamp_utc, occurred_at, model,
                     native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind,
                     payload_hash, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                on conflict(provider, event_key, payload_hash) do nothing
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                on conflict(host_key, profile_key, provider, event_key, payload_hash) do nothing
                 """,
                 (
+                    host_key,
+                    profile_key,
                     provider,
                     event_key,
                     payload["stream_key"],
@@ -1039,8 +2231,9 @@ class Unibase:
         )
         variant_id = int(
             conn.execute(
-                    "select event_variant_id from event_variants where provider = ? and event_key = ? and payload_hash = ?",
-                    (provider, event_key, payload_hash),
+                    f"select event_variant_id from event_variants"
+                    f" where {_EVENT_IDENTITY_MATCH} and payload_hash = ?",
+                    (host_key, profile_key, provider, event_key, payload_hash),
             ).fetchone()[0]
         )
         conn.execute(
@@ -1053,8 +2246,9 @@ class Unibase:
             (variant_id, source_id, source_file_id, scan_generation),
         )
         conn.execute(
-            "insert into canonical_events(provider, event_key) values (?, ?) on conflict(provider, event_key) do nothing",
-            (provider, event_key),
+            "insert into canonical_events(host_key, profile_key, provider, event_key) values (?, ?, ?, ?)"
+            " on conflict(host_key, profile_key, provider, event_key) do nothing",
+            (host_key, profile_key, provider, event_key),
         )
         return variant_id
 
@@ -1064,13 +2258,14 @@ class Unibase:
         source_file_id: int | None,
         events: Iterable[dict],
         scan_generation: int,
-    ) -> set[tuple[str, str]]:
-        event_list = list(events)
+    ) -> set[EventIdentity]:
         with self.connect() as conn:
             conn.execute("begin immediate")
+            host_key = self._source_host_conn(conn, source_id)
+            event_list = [self._event_for_host(event, host_key) for event in events]
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        return {(str(event["provider"]), str(event["event_key"])) for event in event_list}
+        return {event_identity(event) for event in event_list}
 
     def replace_source_file_events(
         self,
@@ -1078,13 +2273,14 @@ class Unibase:
         source_file_id: int,
         events: Iterable[dict],
         scan_generation: int,
-    ) -> set[tuple[str, str]]:
-        event_list = list(events)
+    ) -> set[EventIdentity]:
         with self.connect() as conn:
             conn.execute("begin immediate")
+            host_key = self._source_host_conn(conn, source_id)
+            event_list = [self._event_for_host(event, host_key) for event in events]
             previous = conn.execute(
                 """
-                select distinct ev.provider, ev.event_key
+                select distinct ev.host_key, ev.profile_key, ev.provider, ev.event_key
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
                 where eo.source_id = ? and eo.source_file_id = ?
@@ -1094,46 +2290,51 @@ class Unibase:
             conn.execute("delete from event_occurrences where source_id = ? and source_file_id = ?", (source_id, source_file_id))
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        dirty = {(str(row["provider"]), str(row["event_key"])) for row in previous}
-        dirty.update((str(event["provider"]), str(event["event_key"])) for event in event_list)
+        dirty = {EventIdentity(*(str(value) for value in row)) for row in previous}
+        dirty.update(event_identity(event) for event in event_list)
         return dirty
 
     def replace_source_event_updates(
         self,
         source_id: str,
         source_file_id: int,
-        provider: str,
+        scope: EventScope,
         events: Iterable[dict],
         active_event_keys: set[str],
         scan_generation: int,
-    ) -> set[tuple[str, str]]:
-        event_list = list(events)
-        updated_keys = {str(event["event_key"]) for event in event_list}
+    ) -> set[EventIdentity]:
+        host_key, profile_key, provider = scope
         with self.connect() as conn:
             conn.execute("begin immediate")
+            host_key = self._source_host_conn(conn, source_id)
+            event_list = [self._event_for_host(event, host_key) for event in events]
+            updated_keys = {str(event["event_key"]) for event in event_list}
             existing = conn.execute(
                 """
                 select distinct ev.event_key
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
-                where eo.source_id = ? and ev.provider = ?
+                where eo.source_id = ? and ev.host_key = ? and ev.profile_key = ? and ev.provider = ?
                 """,
-                (source_id, provider),
+                (source_id, host_key, profile_key, provider),
             ).fetchall()
             keys_to_remove = updated_keys | {row["event_key"] for row in existing if row["event_key"] not in active_event_keys}
             for event_key in keys_to_remove:
                 conn.execute(
-                    """
+                    f"""
                     delete from event_occurrences
                     where source_id = ? and event_variant_id in (
-                        select event_variant_id from event_variants where provider = ? and event_key = ?
+                        select event_variant_id from event_variants where {_EVENT_IDENTITY_MATCH}
                     )
                     """,
-                    (source_id, provider, event_key),
+                    (source_id, host_key, profile_key, provider, event_key),
                 )
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        return {(provider, str(event_key)) for event_key in keys_to_remove | updated_keys}
+        return {
+            EventIdentity(host_key, profile_key, provider, str(event_key))
+            for event_key in keys_to_remove | updated_keys
+        }
 
     def register_content_blob(self, sha256: str, size: int, provider: str, parser_version: int) -> tuple[int, bool]:
         with self.connect() as conn:
@@ -1156,7 +2357,7 @@ class Unibase:
         seen_paths: Iterable[str],
         *,
         rebuild_active: bool = True,
-        dirty_event_keys: Iterable[tuple[str, str]] = (),
+        dirty_event_keys: Iterable[EventIdentity] = (),
         complete: bool = True,
     ) -> bool:
         seen = set(seen_paths)
@@ -1165,13 +2366,16 @@ class Unibase:
         with self.connect() as conn:
             rows = conn.execute("select source_file_id, relative_path from source_files where source_id = ?", (source_id,)).fetchall()
             for row in rows:
-                if row["relative_path"] not in seen:
+                # An incomplete inventory is not evidence that a committed
+                # file disappeared. This enforces §6 rule 3 at the storage
+                # boundary, even if a caller forgets to retain its old keys.
+                if complete and row["relative_path"] not in seen:
                     removed = True
                     dirty.update(
-                        (str(event["provider"]), str(event["event_key"]))
+                        EventIdentity(*(str(value) for value in event))
                         for event in conn.execute(
                             """
-                            select distinct ev.provider, ev.event_key
+                            select distinct ev.host_key, ev.profile_key, ev.provider, ev.event_key
                             from event_occurrences eo
                             join event_variants ev on ev.event_variant_id = eo.event_variant_id
                             where eo.source_id = ? and eo.source_file_id = ?
@@ -1204,21 +2408,27 @@ class Unibase:
                 (sanitize_error(error), utc_now(), source_id),
             )
 
-    def rebuild_active_events(self, event_keys: Iterable[tuple[str, str]] | None = None) -> int:
+    def rebuild_active_events(self, event_keys: Iterable[EventIdentity] | None = None) -> int:
         dirty = None if event_keys is None else set(event_keys)
         if dirty == set():
             return int(self.settings()["generation"])
-        with OPERATION_LOCKS.acquire("active-events"):
+        identity_columns = ", ".join(EVENT_IDENTITY_COLUMNS)
+        dirty_join = " and ".join(f"dirty.{column} = ev.{column}" for column in EVENT_IDENTITY_COLUMNS)
+        winner_join = " and ".join(f"canonical.{column} = winner.{column}" for column in EVENT_IDENTITY_COLUMNS)
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)), OPERATION_LOCKS.acquire("active-events"):
             with self.connect() as conn:
                 conn.execute("begin immediate")
                 generation = int(conn.execute("select generation from app_settings where id = 1").fetchone()[0]) + 1
                 conn.execute("drop table if exists temp.dirty_event_keys")
                 if dirty is not None:
                     conn.execute(
-                        "create temp table dirty_event_keys(provider text not null, event_key text not null, primary key(provider, event_key))"
+                        "create temp table dirty_event_keys("
+                        + ", ".join(f"{column} text not null" for column in EVENT_IDENTITY_COLUMNS)
+                        + f", primary key({identity_columns}))"
                     )
                     conn.executemany(
-                        "insert into dirty_event_keys(provider, event_key) values (?, ?)",
+                        f"insert into dirty_event_keys({identity_columns})"
+                        f" values ({', '.join('?' * len(EVENT_IDENTITY_COLUMNS))})",
                         sorted(dirty),
                     )
                 conn.execute("drop table if exists temp.active_event_winners")
@@ -1236,17 +2446,17 @@ class Unibase:
                         from event_variants ev
                         join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
                         join sources s on s.source_id = eo.source_id and s.enabled = 1
-                        {"join dirty_event_keys dirty on dirty.provider = ev.provider and dirty.event_key = ev.event_key" if dirty is not None else ""}
+                        {f"join dirty_event_keys dirty on {dirty_join}" if dirty is not None else ""}
                     ), ranked_variants as (
                         select ranked_sources.*,
                                 row_number() over (
-                                    partition by provider, event_key
+                                    partition by {identity_columns}
                                     order by case when semantics = 'codex_global_dedup' then occurred_at end asc,
                                              case when semantics = 'codex_global_dedup' and lower(trim(model)) = '(unknown)' then 1 else 0 end asc,
                                              priority desc, snapshot_date desc, stable_source_id asc,
                                              scan_generation desc, payload_hash asc
                                 ) variant_rank,
-                               count(*) over (partition by provider, event_key) variant_count
+                               count(*) over (partition by {identity_columns}) variant_count
                         from ranked_sources
                         where source_rank = 1
                     )
@@ -1257,27 +2467,27 @@ class Unibase:
                     conn.execute("delete from active_events")
                     conn.execute("update canonical_events set selected_variant_id = null, conflict_state = 'clean'")
                 else:
+                    active_match = " and ".join(
+                        f"dirty.{column} = active_events.{column}" for column in EVENT_IDENTITY_COLUMNS
+                    )
+                    canonical_match = " and ".join(
+                        f"dirty.{column} = canonical_events.{column}" for column in EVENT_IDENTITY_COLUMNS
+                    )
                     conn.execute(
-                        """
+                        f"""
                         delete from active_events
-                        where exists (
-                            select 1 from dirty_event_keys dirty
-                            where dirty.provider = active_events.provider and dirty.event_key = active_events.event_key
-                        )
+                        where exists (select 1 from dirty_event_keys dirty where {active_match})
                         """
                     )
                     conn.execute(
-                        """
+                        f"""
                         update canonical_events
                         set selected_variant_id = null, conflict_state = 'clean'
-                        where exists (
-                            select 1 from dirty_event_keys dirty
-                            where dirty.provider = canonical_events.provider and dirty.event_key = canonical_events.event_key
-                        )
+                        where exists (select 1 from dirty_event_keys dirty where {canonical_match})
                         """
                     )
                 conn.execute(
-                    """
+                    f"""
                     update canonical_events as canonical
                     set selected_variant_id = winner.event_variant_id,
                         conflict_state = case
@@ -1286,25 +2496,25 @@ class Unibase:
                             else 'clean'
                         end
                     from active_event_winners as winner
-                    where canonical.provider = winner.provider and canonical.event_key = winner.event_key
+                    where {winner_join}
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     insert into active_events(
-                        canonical_event_id, event_variant_id, generation, provider, event_key, stream_key,
-                        timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
-                        input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens,
-                        cost_usd, cost_kind
+                        canonical_event_id, event_variant_id, generation, host_key, profile_key, provider,
+                        event_key, stream_key, timestamp_utc, occurred_at, model, native_provider_id,
+                        semantics, classification, input_tokens, cache_read_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, cost_usd, cost_kind
                     )
-                    select canonical.canonical_event_id, winner.event_variant_id, ?, winner.provider,
-                           winner.event_key, winner.stream_key, winner.timestamp_utc, winner.occurred_at,
-                           winner.model, winner.native_provider_id, winner.semantics, winner.classification,
-                            winner.input_tokens, winner.cache_read_tokens, winner.cache_write_tokens,
-                            winner.output_tokens, winner.reasoning_tokens, winner.cost_usd, winner.cost_kind
+                    select canonical.canonical_event_id, winner.event_variant_id, ?, winner.host_key,
+                           winner.profile_key, winner.provider, winner.event_key, winner.stream_key,
+                           winner.timestamp_utc, winner.occurred_at, winner.model, winner.native_provider_id,
+                            winner.semantics, winner.classification, winner.input_tokens,
+                            winner.cache_read_tokens, winner.cache_write_tokens, winner.output_tokens,
+                            winner.reasoning_tokens, winner.cost_usd, winner.cost_kind
                     from active_event_winners winner
-                    join canonical_events canonical
-                      on canonical.provider = winner.provider and canonical.event_key = winner.event_key
+                    join canonical_events canonical on {winner_join}
                     """,
                     (generation,),
                 )
@@ -1337,50 +2547,181 @@ class Unibase:
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
-    def source_event_keys(self, source_id: str, provider: str) -> set[str]:
+    def source_event_keys(self, source_id: str, scope: EventScope) -> set[str]:
+        host_key, profile_key, provider = scope
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
                 """
                 select distinct ev.event_key
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
-                where eo.source_id = ? and ev.provider = ?
+                where eo.source_id = ? and ev.host_key = ? and ev.profile_key = ? and ev.provider = ?
                 """,
-                (source_id, provider),
+                (source_id, host_key, profile_key, provider),
             ).fetchall()
         return {str(row["event_key"]) for row in rows}
 
-    def reset(self, *, allow_active_operation: bool = False) -> None:
-        with OPERATION_LOCKS.acquire("maintenance"):
+    def codex_external_history_is_proven(self, source_id: str, host_key: str = LOCAL_HOST_KEY) -> bool:
+        """Whether retained external Codex rows have committed profile bindings.
+
+        Full reindex may proceed with an unavailable state inventory only when
+        it can retain an already-proven external projection.  A fresh or
+        fallback-only database must still reject that operation rather than
+        presenting an incomplete inventory as an empty source.
+        """
+        host_key = validate_host_key(host_key)
+        subtree_key_sql = CODEX_SUBTREE_KEY_SQL.format(path="sf.relative_path")
+        subtree_key_valid_sql = CODEX_SUBTREE_KEY_VALID_SQL.format(path="sf.relative_path")
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                f"""
+                select distinct
+                    {subtree_key_sql} subtree_key,
+                    coalesce(cs.binding_status, '') binding_status
+                from source_files sf
+                join sources s on s.source_id = sf.source_id
+                left join codex_subtrees cs
+                  on cs.host_key = s.host_key
+                 and cs.subtree_key = {subtree_key_sql}
+                where sf.source_id = ?
+                  and s.host_key = ?
+                  and s.provider = 'codex'
+                  and sf.relative_path like 'external:%'
+                  and {subtree_key_valid_sql}
+                """,
+                (source_id, host_key),
+            ).fetchall()
+        return bool(rows) and all(row["binding_status"] == BINDING_PROVEN for row in rows)
+
+    def reset(
+        self,
+        *,
+        allow_active_operation: bool = False,
+        preserve_proven_codex: bool = False,
+        advance_lifecycle_epoch: bool = True,
+    ) -> None:
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             if not allow_active_operation and self.active_operation():
                 raise OperationConflict("A Unibase operation is already running")
             with self.connect() as conn:
                 conn.execute("begin immediate")
-                for table in (
-                    "active_events", "diagnostic_events", "record_occurrences", "record_variants",
-                    "event_occurrences", "canonical_events", "event_variants", "logical_streams",
-                    "content_blobs", "source_files",
-                ):
-                    conn.execute(f"delete from {table}")
+                if preserve_proven_codex:
+                    subtree_key_sql = CODEX_SUBTREE_KEY_SQL.format(path="sf.relative_path")
+                    subtree_key_valid_sql = CODEX_SUBTREE_KEY_VALID_SQL.format(path="sf.relative_path")
+                    conn.execute("drop table if exists temp.preserved_codex_source_files")
+                    conn.execute(
+                        f"""
+                        create temp table preserved_codex_source_files as
+                        select distinct sf.source_file_id
+                        from source_files sf
+                        join sources s on s.source_id = sf.source_id
+                        join codex_subtrees cs
+                          on cs.host_key = s.host_key
+                         and cs.subtree_key = {subtree_key_sql}
+                        where s.provider = 'codex'
+                          and sf.relative_path like 'external:%'
+                          and {subtree_key_valid_sql}
+                          and cs.binding_status = ?
+                        """,
+                        (BINDING_PROVEN,),
+                    )
+                    # Active rows and canonical selections are derived data;
+                    # clear them first, then retain only occurrence-backed
+                    # rows belonging to a proven external file.  The final
+                    # full projection rebuild in reset_worker makes the
+                    # retained history active again after all sources import.
+                    conn.execute("delete from active_events")
+                    conn.execute("update canonical_events set selected_variant_id = null, conflict_state = 'clean'")
+                    conn.execute("delete from diagnostic_events")
+                    conn.execute("delete from record_occurrences")
+                    conn.execute("delete from record_variants")
+                    conn.execute(
+                        "delete from event_occurrences where source_file_id is null"
+                        " or source_file_id not in (select source_file_id from temp.preserved_codex_source_files)"
+                    )
+                    conn.execute(
+                        "delete from source_files where source_file_id not in (select source_file_id from temp.preserved_codex_source_files)"
+                    )
+                    conn.execute(
+                        """
+                        delete from event_variants
+                        where not exists (
+                            select 1 from event_occurrences
+                            where event_occurrences.event_variant_id = event_variants.event_variant_id
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        delete from canonical_events
+                        where not exists (
+                            select 1
+                            from event_variants ev
+                            join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
+                            where ev.host_key = canonical_events.host_key
+                              and ev.profile_key = canonical_events.profile_key
+                              and ev.provider = canonical_events.provider
+                              and ev.event_key = canonical_events.event_key
+                        )
+                        """
+                    )
+                    conn.execute("delete from logical_streams")
+                    # Keep the content-cache metadata for retained source
+                    # checkpoints.  Only blobs no longer referenced by any
+                    # retained source file are safe to collect.
+                    conn.execute(
+                        """
+                        delete from content_blobs
+                        where not exists (
+                            select 1 from source_files sf
+                            where sf.content_hash = content_blobs.sha256
+                              and sf.size = content_blobs.size
+                        )
+                        """
+                    )
+                else:
+                    for table in (
+                        "active_events", "diagnostic_events", "record_occurrences", "record_variants",
+                        "event_occurrences", "canonical_events", "event_variants", "logical_streams",
+                        "content_blobs", "source_files",
+                    ):
+                        conn.execute(f"delete from {table}")
                 conn.execute("update sources set discovery_status = 'not_indexed', stale = 0, last_successful_generation = null, file_count = 0, event_count = 0, last_successful_scan = null, error = null")
-                conn.execute("update app_settings set generation = generation + 1, state = 'reset_empty', updated_at = ? where id = 1", (utc_now(),))
+                conn.execute(
+                    "update app_settings set generation = generation + 1, "
+                    "lifecycle_epoch = lifecycle_epoch + ?, state = 'reset_empty', updated_at = ? where id = 1",
+                    (int(advance_lifecycle_epoch), utc_now()),
+                )
 
     def integrity_check(self) -> bool:
         with self.connect(readonly=True) as conn:
             return conn.execute("pragma integrity_check").fetchone()[0] == "ok"
 
-    def create_operation(self, kind: str) -> str:
+    def create_operation(
+        self, kind: str, *, return_lifecycle_epoch: bool = False
+    ) -> str | tuple[str, int]:
         operation_id = stable_id(kind, utc_now(), threading.get_ident())
         now = utc_now()
-        with OPERATION_LOCKS.acquire("maintenance"):
+        with OPERATION_LOCKS.acquire(maintenance_lock_key(self.path)):
             with self.connect() as conn:
                 conn.execute("begin immediate")
                 if conn.execute("select 1 from operations where state in ('queued', 'running') limit 1").fetchone():
                     raise OperationConflict("A Unibase operation is already running")
+                lifecycle_epoch = int(
+                    conn.execute("select lifecycle_epoch from app_settings where id = 1").fetchone()[0]
+                )
+                if kind in {"reset", "resync"}:
+                    conn.execute(
+                        "update app_settings set lifecycle_epoch = lifecycle_epoch + 1, updated_at = ? where id = 1",
+                        (now,),
+                    )
+                    lifecycle_epoch += 1
                 conn.execute(
                     "insert into operations(operation_id, kind, state, created_at, updated_at) values (?, ?, 'queued', ?, ?)",
                     (operation_id, kind, now, now),
                 )
+        if return_lifecycle_epoch:
+            return operation_id, lifecycle_epoch
         return operation_id
 
     def recover_interrupted_operations(self) -> None:

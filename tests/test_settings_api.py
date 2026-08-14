@@ -116,6 +116,7 @@ class SettingsApiTests(unittest.TestCase):
         def add_event(provider, event_key, model, occurred_at):
             self.db.add_event(f"{provider}-live", None, {
                 "provider": provider,
+                "profile_key": unibase.DEFAULT_PROFILE_KEYS[provider],
                 "event_key": event_key,
                 "stream_key": f"stream-{event_key}",
                 "timestamp_utc": "2026-07-16T12:00:00Z",
@@ -246,7 +247,8 @@ class SettingsApiTests(unittest.TestCase):
     def test_model_inventory_excludes_unknown_and_survives_event_reset(self):
         for event_key, model in (("known", "remembered-model"), ("unknown", "(unknown)")):
             self.db.add_event("codex-live", None, {
-                "provider": "codex", "event_key": event_key, "stream_key": event_key,
+                "provider": "codex", "profile_key": unibase.CODEX_DEFAULT_PROFILE_KEY,
+                "event_key": event_key, "stream_key": event_key,
                 "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
                 "model": model, "native_provider_id": "openai", "semantics": "exact",
                 "classification": "usage_update", "input_tokens": 1, "cache_read_tokens": 0,
@@ -562,7 +564,8 @@ class SettingsApiTests(unittest.TestCase):
 
     def test_resync_is_non_destructive_and_forces_full_source_reads(self):
         self.db.add_event("codex-live", None, {
-            "provider": "codex", "event_key": "event-1", "stream_key": "stream-1",
+            "provider": "codex", "profile_key": unibase.CODEX_DEFAULT_PROFILE_KEY,
+            "event_key": "event-1", "stream_key": "stream-1",
             "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
             "model": "gpt-test", "native_provider_id": "openai", "semantics": "exact",
             "classification": "usage_update", "input_tokens": 1, "cache_read_tokens": 0,

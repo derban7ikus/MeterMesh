@@ -24,6 +24,7 @@ def source(source_id, kind, priority, snapshot_date=None):
 def event(input_tokens, *, key="event-1"):
     return {
         "provider": "claude",
+        "profile_key": unibase.CLAUDE_PROFILE_KEY,
         "event_key": key,
         "stream_key": "stream-1",
         "timestamp_utc": "2026-07-16T12:00:00Z",
@@ -95,7 +96,8 @@ class MultisourceDedupTests(unittest.TestCase):
                 True, 400, source_id, None, "ready",
             ))
         shared = {
-            "provider": "codex", "event_key": "dedup-key", "stream_key": "stream-1",
+            "provider": "codex", "profile_key": unibase.CODEX_DEFAULT_PROFILE_KEY,
+            "event_key": "dedup-key", "stream_key": "stream-1",
             "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
             "native_provider_id": "openai", "semantics": "codex_global_dedup",
             "classification": "usage_update", "input_tokens": 10, "cache_read_tokens": 20,

@@ -2379,6 +2379,25 @@ tfoot td {
   border-color: color-mix(in srgb, var(--green) 22%, var(--line-soft));
 }
 
+.host-switch {
+  width: max-content;
+  border-color: color-mix(in srgb, var(--cyan) 24%, var(--line-soft));
+}
+
+.host-option {
+  min-width: 92px;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-option.active {
+  color: var(--chalk);
+  background: color-mix(in srgb, var(--cyan) 13%, var(--graphite-raised));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cyan) 25%, transparent), 0 4px 12px rgba(0, 0, 0, 0.24);
+}
+
 .provider-option {
   display: inline-flex;
   min-width: 96px;
@@ -2482,6 +2501,14 @@ tfoot td {
   gap: 2px;
   color: var(--ash);
   font-size: 11px;
+}
+
+.brand-host {
+  max-width: 180px;
+  overflow: hidden;
+  color: var(--cyan);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .brand-meta strong {
@@ -3137,6 +3164,7 @@ tbody tr:hover td {
   .brand-block,
   .header-filter-row,
   .provider-switch,
+  .host-switch,
   .range-switch {
     width: 100%;
   }

@@ -27,8 +27,8 @@ class UnibaseFoundationTests(unittest.TestCase):
             self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma busy_timeout").fetchone()[0], 30000)
 
-    def test_schema_eleven_defaults_to_merged_models(self):
-        self.assertEqual(unibase.SCHEMA_VERSION, 11)
+    def test_schema_twelve_defaults_to_merged_models(self):
+        self.assertEqual(unibase.SCHEMA_VERSION, 12)
         self.assertEqual(json.loads(self.db.settings()["non_working_weekdays"]), [5, 6])
         self.assertEqual(self.db.settings()["merge_models_across_providers"], 1)
         with self.db.connect(readonly=True) as conn:
@@ -235,6 +235,7 @@ class UnibaseFoundationTests(unittest.TestCase):
             "version": 1,
             "id": "snapshot-1",
             "provider": "codex",
+            "profile_key": unibase.CODEX_DEFAULT_PROFILE_KEY,
             "created_at": "2026-07-16T00:00:00Z",
             "label": "Before reset",
             "root": "root",
@@ -272,6 +273,7 @@ class UnibaseFoundationTests(unittest.TestCase):
             "version": 1,
             "id": "bad",
             "provider": "claude",
+            "profile_key": unibase.CLAUDE_PROFILE_KEY,
             "root": "../outside",
         }), encoding="utf-8")
         source = unibase.discover_backup_sources("claude", child.parent)[0]
@@ -295,7 +297,8 @@ class UnibaseFoundationTests(unittest.TestCase):
         for name, priority in (("live", 1000), ("backup", 500)):
             self.db.register_source(unibase.DiscoveredSource(name, "claude", "live" if name == "live" else "normalized_backup", self.root, name, name, True, priority, None, None, "ready"))
             self.db.add_event(name, None, {
-                "provider": "claude", "event_key": "event-1", "stream_key": "session-1",
+                "provider": "claude", "profile_key": unibase.CLAUDE_PROFILE_KEY,
+                "event_key": "event-1", "stream_key": "session-1",
                 "timestamp_utc": now, "occurred_at": 1784203200, "model": "claude-test",
                 "native_provider_id": "anthropic", "semantics": "metadata", "classification": "usage_update",
                 "input_tokens": 10, "cache_read_tokens": 2, "cache_write_tokens": 3,
@@ -315,7 +318,8 @@ class UnibaseFoundationTests(unittest.TestCase):
         ))
         for index in (1, 2):
             self.db.add_event("live", None, {
-                "provider": "codex", "event_key": f"event-{index}", "stream_key": f"stream-{index}",
+                "provider": "codex", "profile_key": unibase.CODEX_DEFAULT_PROFILE_KEY,
+                "event_key": f"event-{index}", "stream_key": f"stream-{index}",
                 "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200 + index,
                 "model": "gpt-test", "native_provider_id": "openai", "semantics": "exact",
                 "classification": "usage_update", "input_tokens": index, "cache_read_tokens": 0,
@@ -324,7 +328,7 @@ class UnibaseFoundationTests(unittest.TestCase):
             }, 1)
         first_generation = self.db.rebuild_active_events()
 
-        second_generation = self.db.rebuild_active_events({("codex", "event-1")})
+        second_generation = self.db.rebuild_active_events({(unibase.LOCAL_HOST_KEY, unibase.CODEX_DEFAULT_PROFILE_KEY, "codex", "event-1")})
         rows = {row["event_key"]: row for row in self.db.active_event_rows("codex")}
 
         self.assertGreater(second_generation, first_generation)
@@ -338,7 +342,8 @@ class UnibaseFoundationTests(unittest.TestCase):
         ))
         source_file_id = self.db.upsert_source_file("live", "file:safe", "transcript", size=1, mtime_ns=1)
         original = {
-            "provider": "claude", "event_key": "event-1", "stream_key": "stream-1",
+            "provider": "claude", "profile_key": unibase.CLAUDE_PROFILE_KEY,
+            "event_key": "event-1", "stream_key": "stream-1",
             "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
             "model": "claude-test", "native_provider_id": "anthropic", "semantics": "claude_metadata",
             "classification": "usage_update", "input_tokens": 1, "cache_read_tokens": 0,
@@ -349,14 +354,14 @@ class UnibaseFoundationTests(unittest.TestCase):
         self.db.rebuild_active_events()
 
         self.db.add_events("live", source_file_id, [{**original, "input_tokens": 9}], 2)
-        self.db.rebuild_active_events({("claude", "event-1")})
+        self.db.rebuild_active_events({(unibase.LOCAL_HOST_KEY, unibase.CLAUDE_PROFILE_KEY, "claude", "event-1")})
 
         self.assertEqual(self.db.active_event_rows("claude")[0]["input_tokens"], 9)
         with self.db.connect(readonly=True) as conn:
             self.assertEqual(conn.execute("select count(*) from event_variants").fetchone()[0], 2)
 
         self.db.add_events("live", source_file_id, [original], 3)
-        self.db.rebuild_active_events({("claude", "event-1")})
+        self.db.rebuild_active_events({(unibase.LOCAL_HOST_KEY, unibase.CLAUDE_PROFILE_KEY, "claude", "event-1")})
         self.assertEqual(self.db.active_event_rows("claude")[0]["input_tokens"], 1)
 
     def test_latest_occurrence_generation_wins_for_duplicate_variant(self):
@@ -369,7 +374,8 @@ class UnibaseFoundationTests(unittest.TestCase):
             for index in range(3)
         ]
         event = {
-            "provider": "claude", "event_key": "event-1", "stream_key": "stream-1",
+            "provider": "claude", "profile_key": unibase.CLAUDE_PROFILE_KEY,
+            "event_key": "event-1", "stream_key": "stream-1",
             "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
             "model": "claude-test", "native_provider_id": "anthropic", "semantics": "claude_metadata",
             "classification": "usage_update", "input_tokens": 1, "cache_read_tokens": 0,
@@ -408,7 +414,8 @@ class UnibaseFoundationTests(unittest.TestCase):
         ))
         source_file_id = self.db.upsert_source_file("backup", "session.jsonl", "transcript", size=1, mtime_ns=1)
         valid = {
-            "provider": "claude", "event_key": "event-1", "stream_key": "stream-1",
+            "provider": "claude", "profile_key": unibase.CLAUDE_PROFILE_KEY,
+            "event_key": "event-1", "stream_key": "stream-1",
             "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
             "model": "claude-test", "native_provider_id": "anthropic", "semantics": "claude_metadata",
             "classification": "usage_update", "input_tokens": 10, "cache_read_tokens": 0,
@@ -419,7 +426,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         self.db.rebuild_active_events()
 
         with self.assertRaises(KeyError):
-            self.db.replace_source_file_events("backup", source_file_id, [{"provider": "claude"}], 2)
+            self.db.replace_source_file_events("backup", source_file_id, [{"provider": "claude", "profile_key": unibase.CLAUDE_PROFILE_KEY}], 2)
         self.db.rebuild_active_events()
 
         self.assertEqual(len(self.db.active_event_rows("claude")), 1)
@@ -430,7 +437,8 @@ class UnibaseFoundationTests(unittest.TestCase):
             True, 500, None, None, "ready",
         ))
         original = {
-            "provider": "claude", "event_key": "event-1", "stream_key": "stream-1",
+            "provider": "claude", "profile_key": unibase.CLAUDE_PROFILE_KEY,
+            "event_key": "event-1", "stream_key": "stream-1",
             "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
             "model": "claude-test", "native_provider_id": "anthropic", "semantics": "metadata",
             "classification": "usage_update", "input_tokens": 1, "cache_read_tokens": 0,

@@ -8,7 +8,17 @@ import json
 import re
 from pathlib import Path
 
-from unibase import Unibase, open_source_sqlite_readonly, sanitize_error, stable_id
+from unibase import (
+    BINDING_PROVEN,
+    CODEX_BINDING_RESULT_AMBIGUOUS,
+    CODEX_BINDING_RESULT_UNMAPPED,
+    CODEX_DEFAULT_PROFILE_KEY,
+    EventIdentity,
+    LOCAL_HOST_KEY,
+    Unibase,
+    validate_host_key,
+)
+from unibase import open_source_sqlite_readonly, sanitize_error, stable_id
 
 
 PARSER_VERSION = 3
@@ -21,6 +31,47 @@ DEDUP_USAGE_FIELDS = (
 )
 ROLLOUT_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 ROLLOUT_FILENAME = re.compile(r"^rollout-.*\.jsonl$")
+
+
+def _codex_mapping_error(pending_external_files: int) -> str:
+    if pending_external_files:
+        return (
+            f"Codex profile mapping pending for {pending_external_files} external rollout(s); "
+            "retained committed data"
+        )
+    return "Codex state inventory is incomplete or ambiguous; retained committed data"
+
+
+def _codex_import_result(
+    *,
+    files: int,
+    scanned_files: int,
+    processed_lines: int,
+    malformed_lines: int,
+    token_count_events: int,
+    minimum_timestamp: str | None,
+    maximum_timestamp: str | None,
+    processed_records: int,
+    active_event_count: int,
+    pending_external_files: int,
+) -> dict[str, object]:
+    """Build the stable Codex import response for every lifecycle path."""
+    return {
+        "files": files,
+        "scanned_files": scanned_files,
+        "processed_files": scanned_files,
+        "processed_lines": processed_lines,
+        "malformed_lines": malformed_lines,
+        "token_count_events": token_count_events,
+        "unique_usage_records": active_event_count,
+        "duplicate_usage_events": max(token_count_events - active_event_count, 0),
+        "minimum_timestamp": minimum_timestamp,
+        "maximum_timestamp": maximum_timestamp,
+        "processed_records": processed_records,
+        "new_events": processed_records,
+        "events": active_event_count,
+        "pending_external_files": pending_external_files,
+    }
 
 
 def canonical_json(value: object) -> str:
@@ -175,31 +226,98 @@ def _validated_state_rollout(value: object) -> tuple[Path, Path, str] | None:
     return resolved, sessions_root, relative
 
 
-def _state_rollouts(state_path: Path) -> tuple[dict[Path, str], bool]:
-    if not state_path.is_file():
-        return {}, False
+def subtree_key(sessions_root: Path) -> str:
+    """The opaque namespace of one physical rollout directory.
+
+    These bytes are already stored inside `external:<subtree_key>:<file_key>`
+    source-file keys, and §4 requires them to stay exactly as they are.
+    """
+    return stable_id("codex", "rollout-root", str(sessions_root))
+
+
+def profile_key_for(sessions_root: Path, default_root: Path) -> str:
+    """The accounting scope one rollout directory belongs to (§3).
+
+    `sessions` and `archived_sessions` of one profile share a parent, so both
+    resolve to the same key -- which is what keeps a profile that spans both
+    directories deduplicating as one scope. The configured root is the default
+    profile, and takes the sentinel that the migration baseline and the default
+    globbed `file:` rollouts already carry.
+
+    The derived key is a digest of the profile's directory, in the same shape
+    as the subtree keys that already ship. No path is stored (§4).
+    """
+    home = sessions_root.parent
+    if home == default_root:
+        return CODEX_DEFAULT_PROFILE_KEY
+    return stable_id("codex", "profile", str(home))
+
+
+def state_profile_map(state_path: Path, default_root: Path) -> tuple[dict[str, str], bool]:
+    """Derive subtree -> profile from a `state_5.sqlite` inventory, transiently.
+
+    Returns the mapping and whether the inventory is complete. The mapping is
+    only a candidate: what a subtree is actually accounted to is what the
+    `codex_subtrees` registry says, and only the proven correction of §5 may
+    change that. Attributing occurrences on a partial inventory would be the
+    partial rebinding that §6 rule 4 forbids.
+    """
+    _, mapping, _, complete = _state_inventory(state_path, default_root)
+    return mapping, complete
+
+
+def _state_rollout_rows(state_path: Path) -> tuple[list, bool]:
     try:
         with open_source_sqlite_readonly(state_path) as conn:
             columns = {row[1] for row in conn.execute("pragma table_info(threads)")}
             if "rollout_path" not in columns:
-                return {}, False
+                return [], False
             model_sql = "model" if "model" in columns else "null"
-            rows = conn.execute(
+            return conn.execute(
                 f"select rollout_path, {model_sql} model from threads where rollout_path != ''"
-            ).fetchall()
+            ).fetchall(), True
     except Exception:
-        return {}, False
+        return [], False
+
+
+def _state_rollouts(state_path: Path) -> tuple[dict[Path, str], bool]:
+    rollouts, _, _, complete = _state_inventory(state_path, state_path.parent)
+    return rollouts, complete
+
+
+def _state_inventory(
+    state_path: Path,
+    default_root: Path,
+) -> tuple[dict[Path, str], dict[str, str], list[tuple[Path, Path, str]], bool]:
+    """Read one immutable state snapshot for both rollout and profile maps."""
+    if not state_path.is_file():
+        return {}, {}, [], False
+    try:
+        resolved_default = Path(default_root).resolve()
+    except (OSError, RuntimeError):
+        return {}, {}, [], False
+    rows, readable = _state_rollout_rows(state_path)
+    if not readable:
+        return {}, {}, [], False
 
     rollouts: dict[Path, str] = {}
+    mapping: dict[str, str] = {}
+    entries: dict[Path, tuple[Path, Path, str]] = {}
     complete = True
     for row in rows:
         validated = _validated_state_rollout(row["rollout_path"])
         if validated is None:
             complete = False
             continue
-        path, _, _ = validated
-        rollouts[path] = str(row["model"] or "(unknown)")
-    return rollouts, complete
+        resolved, sessions_root, relative = validated
+        if not resolved.is_file():
+            complete = False
+            continue
+        model = str(row["model"] or "(unknown)")
+        rollouts[resolved] = model
+        mapping[subtree_key(sessions_root)] = profile_key_for(sessions_root, resolved_default)
+        entries[resolved] = (resolved, sessions_root, relative)
+    return rollouts, mapping, [entries[path] for path in sorted(entries)], complete
 
 
 def import_codex_source(
@@ -212,42 +330,97 @@ def import_codex_source(
     non_destructive: bool = False,
 ) -> dict[str, object]:
     source_id = str(source["source_id"])
+    host_key = validate_host_key(source.get("host_key") or LOCAL_HOST_KEY)
     root = Path(source["root_path"])
     if not root.exists():
         error = FileNotFoundError("Codex source is unavailable")
         unibase.mark_source_error(source_id, error)
         raise error
     default_files = codex_usage_files(root)
+    default_paths = {path.resolve() for path in default_files}
     is_live = source.get("kind") == "live"
-    state_rollouts, state_inventory_complete = _state_rollouts(
-        state_path or root / "state_5.sqlite"
-    )
+    state_path = state_path or root / "state_5.sqlite"
+    state_rollouts, candidate, state_entries, state_inventory_complete = _state_inventory(state_path, root.resolve())
     backup_models = {path.name: model for path, model in state_rollouts.items()} if not is_live else {}
 
-    inventory: list[tuple[Path, str]] = []
-    default_paths = set()
-    for path in default_files:
-        resolved = path.resolve()
-        default_paths.add(resolved)
-        relative = path.relative_to(root).as_posix()
-        inventory.append((path, f'file:{stable_id("codex", "source-file", relative)}'))
-    for path in (sorted(state_rollouts) if is_live else []):
-        if path in default_paths:
-            continue
-        validated = _validated_state_rollout(str(path))
-        if validated is None:
-            state_inventory_complete = False
-            continue
-        resolved, sessions_root, relative = validated
-        root_key = stable_id("codex", "rollout-root", str(sessions_root))
-        file_key = stable_id("codex", "source-file", relative)
-        external_key = f"external:{root_key}:{file_key}"
-        if not resolved.is_file():
-            state_inventory_complete = False
-            continue
-        inventory.append((resolved, external_key))
+    # A complete inventory is only a candidate until the relational
+    # correction proves it against the registry. Incomplete discovery leaves
+    # the registry/correction untouched, retains proven external history, and
+    # still permits deterministic default-profile imports.
+    binding_result: dict[str, object] | None = None
+    external_subtrees: set[str] = set()
+    external_rollouts: list[tuple[Path, str, str]] = []
+    if is_live:
+        for path, sessions_root, relative in state_entries:
+            if path in default_paths:
+                continue
+            root_key = subtree_key(sessions_root)
+            external_subtrees.add(root_key)
+            external_rollouts.append((
+                path,
+                f"external:{root_key}:{stable_id('codex', 'source-file', relative)}",
+                root_key,
+            ))
+        if state_inventory_complete:
+            binding_result = unibase.apply_codex_profile_bindings(
+                candidate,
+                host_key=host_key,
+                external_subtrees=external_subtrees,
+            )
+            if binding_result.get("status") in {
+                CODEX_BINDING_RESULT_UNMAPPED,
+                CODEX_BINDING_RESULT_AMBIGUOUS,
+            }:
+                # A candidate that cannot account for every committed subtree
+                # is not an authoritative deletion.  §6 rule 4 requires the
+                # whole correction to abort, preserving the committed view.
+                state_inventory_complete = False
+        bindings = unibase.codex_subtree_bindings(host_key)
+    else:
+        bindings = unibase.codex_subtree_bindings(host_key)
 
-    if require_state_inventory and not state_inventory_complete:
+    # Admit each external rollout independently once its subtree has a proven
+    # registry binding. An incomplete candidate can therefore keep local
+    # `file:` imports usable and continue known external imports, while a new
+    # or ambiguous external subtree remains pending rather than falling back
+    # into the default profile (§6 rule 5).
+    pending_external_files = 0
+    external_inventory: list[tuple[Path, str, str]] = []
+    if is_live:
+        blocked_subtrees: set[str] = set()
+        if (
+            binding_result
+            and binding_result.get("status") in {CODEX_BINDING_RESULT_UNMAPPED, CODEX_BINDING_RESULT_AMBIGUOUS}
+            and binding_result.get("subtree_key")
+        ):
+            blocked_subtrees.add(str(binding_result["subtree_key"]))
+        for resolved, file_key, root_key in external_rollouts:
+            binding = bindings.get(root_key)
+            if (
+                root_key in blocked_subtrees
+                or binding is None
+                or binding.get("binding_status") != BINDING_PROVEN
+            ):
+                pending_external_files += 1
+                continue
+            external_inventory.append((resolved, file_key, str(binding["profile_key"])))
+
+    # Every admitted entry carries the profile the rollout is accounted to.
+    # Rollouts globbed under the configured root are the default profile by
+    # definition (§5). External rollouts use only a proven registry binding.
+    inventory: list[tuple[Path, str, str]] = []
+    for path in default_files:
+        relative = path.relative_to(root).as_posix()
+        inventory.append((
+            path, f'file:{stable_id("codex", "source-file", relative)}', CODEX_DEFAULT_PROFILE_KEY,
+        ))
+    inventory.extend(external_inventory)
+
+    if (
+        require_state_inventory
+        and not state_inventory_complete
+        and not unibase.codex_external_history_is_proven(source_id, host_key)
+    ):
         raise RuntimeError("Codex state inventory is unavailable or incomplete")
 
     scan_generation = unibase.begin_source_scan(source_id)
@@ -260,9 +433,9 @@ def import_codex_source(
     token_count_events = 0
     minimum_timestamp = None
     maximum_timestamp = None
-    dirty_event_keys: set[tuple[str, str]] = set()
+    dirty_event_keys: set[EventIdentity] = set()
     try:
-        for path, file_key in inventory:
+        for path, file_key, profile_key in inventory:
             seen_paths.append(file_key)
             stat = path.stat()
             previous = unibase.file_checkpoint(source_id, file_key)
@@ -312,6 +485,7 @@ def import_codex_source(
                 event_key = item["dedup_key"]
                 parsed_events.append({
                     "provider": "codex",
+                    "profile_key": profile_key,
                     "event_key": event_key,
                     "stream_key": stream_key,
                     "timestamp_utc": item["timestamp_utc"],
@@ -350,33 +524,30 @@ def import_codex_source(
             )
         if non_destructive:
             seen_paths.extend(key for key in unibase.source_file_keys(source_id) if key not in seen_paths)
+        unibase.ensure_codex_subtree_fallbacks(source_id, host_key)
         unibase.reconcile_source_files(
             source_id,
             scan_generation,
             seen_paths,
             rebuild_active=False,
             dirty_event_keys=dirty_event_keys,
-            complete=not non_destructive,
+            complete=(not non_destructive and (not is_live or state_inventory_complete)),
         )
         if is_live and not state_inventory_complete:
-            unibase.mark_source_error(source_id, "Codex state inventory is incomplete; retained committed data")
+            unibase.mark_source_error(source_id, _codex_mapping_error(pending_external_files))
         active_events = unibase.active_event_rows("codex")
-        unique_usage_records = len(active_events)
-        return {
-            "files": len(set(seen_paths)),
-            "scanned_files": parsed_files,
-            "processed_files": parsed_files,
-            "processed_lines": processed_lines,
-            "malformed_lines": malformed_lines,
-            "token_count_events": token_count_events,
-            "unique_usage_records": unique_usage_records,
-            "duplicate_usage_events": max(token_count_events - unique_usage_records, 0),
-            "minimum_timestamp": minimum_timestamp,
-            "maximum_timestamp": maximum_timestamp,
-            "processed_records": imported,
-            "new_events": imported,
-            "events": len(active_events),
-        }
+        return _codex_import_result(
+            files=len(set(seen_paths)),
+            scanned_files=parsed_files,
+            processed_lines=processed_lines,
+            malformed_lines=malformed_lines,
+            token_count_events=token_count_events,
+            minimum_timestamp=minimum_timestamp,
+            maximum_timestamp=maximum_timestamp,
+            processed_records=imported,
+            active_event_count=len(active_events),
+            pending_external_files=pending_external_files,
+        )
     except Exception as exc:
         unibase.mark_source_error(source_id, sanitize_error(exc) or "Codex import failed")
         raise
