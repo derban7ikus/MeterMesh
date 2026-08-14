@@ -52,6 +52,33 @@ OPENCODE_USAGE_DB / --opencode-db
 
 `--claude-db` remains accepted for one transition release but does not select the Unibase path.
 
+## Remote Hosts
+
+Remote hosts are optional. The dashboard exposes host registry and lifecycle
+state, while SSH/rsync connection details remain in the owner-only
+`remote-connections.json` file and are consumed by `remote_worker.py`, outside
+the API process.
+
+Configure and refresh a host from the MeterMesh checkout:
+
+```bash
+DB="$HOME/.metermesh/unibase.sqlite3"
+python3 -m remote_worker --db "$DB" configure \
+  --host-key travel-box --display-name "Travel box" \
+  --address travel-box.example --user meter \
+  --identity-file "$HOME/.ssh/metermesh" \
+  --known-hosts-file "$HOME/.ssh/known_hosts" \
+  --remote-codex-root "$HOME/.codex" \
+  --remote-state-db "$HOME/.codex/state_5.sqlite" \
+  --remote-opencode-db "$HOME/.local/share/opencode/opencode.db"
+python3 -m remote_worker --db "$DB" refresh --host-key travel-box
+```
+
+The source host needs the `remote_replica` exporter available to the configured
+`python3` command, or an explicit `--export-command` can be supplied. A
+Disconnect keeps the last successful replica and indexed history; Forget
+removes the host's indexed data, replica, configuration, and state.
+
 ## Backup Snapshots
 
 MeterMesh creates an `add_stat` directory for every provider:
@@ -277,6 +304,13 @@ GET  /api/usage
 GET  /data.json              compatibility alias
 GET  /api/requests
 GET  /api/settings
+GET  /api/hosts
+POST /api/hosts
+GET  /api/hosts/<host-key>
+POST /api/hosts/<host-key>/rename
+POST /api/hosts/<host-key>/refresh
+POST /api/hosts/<host-key>/disconnect
+POST /api/hosts/<host-key>/forget
 POST /api/settings
 POST /api/unibase/reset
 POST /api/unibase/reindex

@@ -336,7 +336,20 @@ def import_codex_source(
         error = FileNotFoundError("Codex source is unavailable")
         unibase.mark_source_error(source_id, error)
         raise error
-    default_files = codex_usage_files(root)
+    remote_rollouts = source.get("remote_rollouts")
+    remote_models: dict[Path, str] = {}
+    if isinstance(remote_rollouts, list):
+        default_files = []
+        for item in remote_rollouts:
+            if not isinstance(item, dict):
+                continue
+            relative = str(item.get("relative_path") or "")
+            path = (root / relative).resolve()
+            if path.is_file() and path.is_relative_to(root.resolve()):
+                default_files.append(path)
+                remote_models[path] = str(item.get("model") or "(unknown)")
+    else:
+        default_files = codex_usage_files(root)
     default_paths = {path.resolve() for path in default_files}
     is_live = source.get("kind") == "live"
     state_path = state_path or root / "state_5.sqlite"
@@ -409,12 +422,28 @@ def import_codex_source(
     # Rollouts globbed under the configured root are the default profile by
     # definition (§5). External rollouts use only a proven registry binding.
     inventory: list[tuple[Path, str, str]] = []
-    for path in default_files:
-        relative = path.relative_to(root).as_posix()
-        inventory.append((
-            path, f'file:{stable_id("codex", "source-file", relative)}', CODEX_DEFAULT_PROFILE_KEY,
-        ))
-    inventory.extend(external_inventory)
+    if isinstance(remote_rollouts, list):
+        remote_profile_key = str(source.get("remote_profile_key") or CODEX_DEFAULT_PROFILE_KEY)
+        remote_prefix = str(source.get("remote_file_prefix") or "remote")
+        for item in remote_rollouts:
+            if not isinstance(item, dict):
+                continue
+            relative = str(item.get("relative_path") or "")
+            path = (root / relative).resolve()
+            if not path.is_file() or not path.is_relative_to(root.resolve()):
+                continue
+            inventory.append((
+                path,
+                str(item.get("file_key") or f"{remote_prefix}:{stable_id('codex', 'source-file', relative)}"),
+                str(item.get("profile_key") or remote_profile_key),
+            ))
+    else:
+        for path in default_files:
+            relative = path.relative_to(root).as_posix()
+            inventory.append((
+                path, f'file:{stable_id("codex", "source-file", relative)}', CODEX_DEFAULT_PROFILE_KEY,
+            ))
+        inventory.extend(external_inventory)
 
     if (
         require_state_inventory
@@ -468,7 +497,7 @@ def import_codex_source(
                 scan_generation=scan_generation, parser_version=parser_version,
             )
             stream_key, metadata_model = rollout_metadata(path, content_hash)
-            model = state_rollouts.get(path.resolve(), backup_models.get(path.name, metadata_model))
+            model = remote_models.get(path.resolve(), state_rollouts.get(path.resolve(), backup_models.get(path.name, metadata_model)))
             telemetry = scan_rollout_deduplicated_usage(path, stream_key, model)
             diagnostics = telemetry["diagnostics"]
             processed_lines += int(diagnostics["processed_lines"])

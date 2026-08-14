@@ -29,6 +29,61 @@ def resolve_opencode_db(
     return Path(value).expanduser() if value else (data_dir or default_opencode_data_dir(env)) / "opencode.db"
 
 
+def snapshot_opencode_database(source_path: Path | str, destination: Path | str) -> Path:
+    """Create a standalone, transactionally consistent OpenCode snapshot.
+
+    The source is opened read-only and copied through SQLite's backup API.  A
+    raw ``opencode.db`` plus ``-wal`` copy is intentionally never accepted:
+    those files can describe different source moments.  The destination is a
+    single database with its own integrity check and no WAL sidecars.
+    """
+    source = Path(source_path).expanduser()
+    target = Path(destination).expanduser()
+    if source.is_symlink() or not source.is_file():
+        raise FileNotFoundError("OpenCode source database is unavailable")
+    if target.resolve() == source.resolve():
+        raise ValueError("OpenCode snapshot destination must differ from the source")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except OSError:
+        pass
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    temporary.unlink(missing_ok=True)
+    source_conn = open_source_sqlite_readonly(source)
+    destination_conn: sqlite3.Connection | None = None
+    try:
+        destination_conn = sqlite3.connect(temporary)
+        try:
+            os.chmod(temporary, 0o600)
+        except OSError:
+            pass
+        source_conn.backup(destination_conn)
+        destination_conn.commit()
+        integrity = destination_conn.execute("pragma integrity_check").fetchone()
+        if integrity is None or str(integrity[0]).lower() != "ok":
+            raise RuntimeError("OpenCode snapshot integrity check failed")
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    finally:
+        source_conn.close()
+        if destination_conn is not None:
+            destination_conn.close()
+    try:
+        os.replace(temporary, target)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    target.with_name(target.name + "-wal").unlink(missing_ok=True)
+    target.with_name(target.name + "-shm").unlink(missing_ok=True)
+    return target
+
+
 def schema_capabilities(conn: sqlite3.Connection) -> dict:
     message_columns = {row[1] for row in conn.execute("pragma table_info(message)")}
     session_columns = {row[1] for row in conn.execute("pragma table_info(session)")}

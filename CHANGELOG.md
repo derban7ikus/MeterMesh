@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added the PR 2 remote lifecycle: owner-only SSH/rsync configuration,
+  immutable manifest-verified generations, bounded per-host refresh/import,
+  retained replicas on Disconnect, explicit Forget cleanup, and source-host
+  OpenCode snapshots.
+
 ## 2.2.3 - 2026-08-09
 
 - Added Codex `archived_sessions` ingestion so archived rollout files remain indexed without leaving the live source in an error state.
