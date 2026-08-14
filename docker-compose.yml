@@ -44,5 +44,62 @@ services:
     cap_drop:
       - ALL
 
+  # Source-host exporter for PR 3. It is deliberately profile-gated: the
+  # default dashboard service remains unchanged for users who do not publish
+  # a Docker-backed remote host. The sidecar's provider mounts are read-only;
+  # only its generated SSH host key and temporary replica generations are
+  # writable.
+  metermesh-remote-sidecar:
+    profiles:
+      - remote-sidecar
+    build:
+      context: .
+      dockerfile: docker/sidecar/Dockerfile
+    image: metermesh-sidecar:local
+    container_name: ${METERMESH_SIDECAR_CONTAINER_NAME:-metermesh-remote-sidecar}
+    init: true
+    environment:
+      METERMESH_SIDECAR_HOST_KEY: ${METERMESH_SIDECAR_HOST_KEY:-remote-sidecar}
+      METERMESH_SIDECAR_WORK_DIR: /tmp/metermesh
+      METERMESH_REMOTE_CODEX_ROOT: ${HOME:?HOME must be set}/.codex
+      METERMESH_REMOTE_STATE_DB: ${HOME:?HOME must be set}/.codex/state_5.sqlite
+      METERMESH_REMOTE_OPENCODE_DB: ${HOME:?HOME must be set}/.local/share/opencode/opencode.db
+    ports:
+      - "${METERMESH_SIDECAR_BIND_ADDRESS:-0.0.0.0}:${METERMESH_SIDECAR_PORT:-2222}:2222"
+    volumes:
+      - metermesh-sidecar-ssh:/var/lib/metermesh/ssh
+      - type: bind
+        source: ${METERMESH_SIDECAR_AUTHORIZED_KEYS_FILE:-.metermesh/sidecar/authorized_keys}
+        target: /etc/metermesh/authorized_keys
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME:?HOME must be set}/.codex
+        target: ${HOME:?HOME must be set}/.codex
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME:?HOME must be set}/.codex-work
+        target: ${HOME:?HOME must be set}/.codex-work
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME:?HOME must be set}/.local/share/opencode
+        target: ${HOME:?HOME must be set}/.local/share/opencode
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /run:size=16m,mode=0755
+      - /tmp:size=512m,mode=0700
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
 volumes:
   metermesh-unibase:
+  metermesh-sidecar-ssh:

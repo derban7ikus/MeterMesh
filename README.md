@@ -79,6 +79,61 @@ The source host needs the `remote_replica` exporter available to the configured
 Disconnect keeps the last successful replica and indexed history; Forget
 removes the host's indexed data, replica, configuration, and state.
 
+### Docker source-host sidecar
+
+PR2 can also fetch from the optional PR3 sidecar. Run this profile on the
+source host; it publishes only Codex/OpenCode manifest generations over
+key-only SSH and keeps every provider mount read-only. The default dashboard
+Compose service does not start the sidecar.
+
+On the source host, prepare the second profile mount and the authorized-key
+file:
+
+```bash
+mkdir -p "$HOME/.codex-work" .metermesh/sidecar
+touch .metermesh/sidecar/authorized_keys
+chmod 600 .metermesh/sidecar/authorized_keys
+```
+
+Generate one client key on the owner machine and copy the printed public key
+into that `authorized_keys` file:
+
+```bash
+python3 -m remote_worker --db "$DB" enroll \
+  --host-key travel-box --address travel-box.example --port 2222 \
+  --key-only
+```
+
+Start the sidecar on the source host. Set `METERMESH_SIDECAR_HOST_KEY` to the
+same opaque key used by the owner worker:
+
+```bash
+METERMESH_SIDECAR_HOST_KEY=travel-box \
+docker compose --profile remote-sidecar up -d metermesh-remote-sidecar
+```
+
+After verifying the sidecar fingerprint out of band, enroll its host key and
+save the owner-side connection config. `--accept-new-host-key` is deliberately
+explicit; later enrollment rejects a changed key.
+
+```bash
+ssh-keyscan -p 2222 -t ed25519 travel-box.example | ssh-keygen -lf -
+python3 -m remote_worker --db "$DB" enroll \
+  --host-key travel-box --address travel-box.example --port 2222 \
+  --remote-codex-root "$HOME/.codex" \
+  --remote-state-db "$HOME/.codex/state_5.sqlite" \
+  --remote-opencode-db "$HOME/.local/share/opencode/opencode.db" \
+  --accept-new-host-key
+python3 -m remote_worker --db "$DB" refresh --host-key travel-box
+```
+
+The sidecar uses the same absolute paths recorded by Codex's state database.
+Its `.codex`, `.codex-work`, and OpenCode mounts must exist and remain
+read-only; `create_host_path: false` makes a missing mount fail closed. Set
+`METERMESH_SIDECAR_BIND_ADDRESS` and firewall access as appropriate for the
+source host. The sidecar's SSH host key is retained in the
+`metermesh-sidecar-ssh` volume.
+
 ## Backup Snapshots
 
 MeterMesh creates an `add_stat` directory for every provider:

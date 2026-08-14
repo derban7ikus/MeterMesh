@@ -68,8 +68,9 @@ Verification and design record:
 ## Status
 
 **Status as of 2026-08-14:** design approved, §6 answered, Stage A and Stage B
-complete on branch `feat/multihost-stage-a`; only the release-gate tasks remain.
-Base commit `37718f2`. **The task breakdown is §15; §17 records the
+complete, PR2 remote lifecycle complete, and PR3 Docker sidecar complete on the
+working branch. The PR1 release-gate tasks remain separate from this PR3
+delivery. Base commit `37718f2`. **The task breakdown is §15; §17 records the
 implemented Stage A behavior and the host-aware implementation decisions a new
 session needs.**
 
@@ -83,7 +84,7 @@ session needs.**
 | `24b42fc` | `A6` prove Codex profile bindings transactionally |
 | working tree | Stage A review corrections, complete Stage B host widening, verification gates, and handoff alignment |
 
-Suite: `PYTHONPATH=.:tests python3 -m unittest discover -s tests -p "test_*.py"` — 203 tests, green. `node --test tests/*.test.mjs` — 49 tests, green. `npm run build`, `npm run check`, and `git diff --check` are green.
+Suite: `PYTHONPATH=.:tests python3 -m unittest discover -s tests -p "test_*.py"` — 226 tests, green. `node --test tests/*.test.mjs` — 50 tests, green. `npm run build`, `npm run check`, and `git diff --check` are green. `tests/docker/sidecar-smoke.sh` is green when Docker is available.
 
 Tracking issue: <https://github.com/Greenleaf77/MeterMesh/issues/13>
 
@@ -371,8 +372,9 @@ npm run check
 ```
 
 The Python and Node suites are currently green as recorded at the top of this
-document. The full migration/refresh/reindex/restart matrix and Docker
-checks remain tracked by A10 and R3.
+document. The full migration/refresh/reindex/restart matrix remains tracked by
+A10 and R3; the PR3 sidecar and two-profile Docker gate is covered by
+`tests/docker/sidecar-smoke.sh`.
 
 ### Acceptance criteria
 
@@ -599,9 +601,12 @@ Mandatory, not optional (§7) — the ladder only moves forward.
 - [ ] Run the full §12 matrix, including the real second same-path read-only Codex-Work mount.
 
 #### Task R4: Optional Docker profile
-- [ ] Keep the Codex-Work mount out of the default Compose service.
+- [X] Keep the Codex-Work mount out of the default Compose service.
 
-The mount goes in an **optional profile or a test-only override**. Never in the default service — `create_host_path: false` would break `docker compose up -d` for every user without that directory (§12 trap).
+The mount is in the `remote-sidecar` profile and the default service remains
+unchanged. Never put it in the default service — `create_host_path: false`
+would break `docker compose up -d` for every user without that directory (§12
+trap).
 
 #### Task R5: Release documentation
 - [ ] Update CHANGELOG, README, and version metadata.
@@ -663,13 +668,28 @@ sidecars from the transferred snapshot.
 ### 15.7 PR 3 — Docker sidecar
 
 #### Task P3-1: Sidecar image
-- [ ] Implement the frozen replica protocol.
+- [X] Implement the frozen replica protocol.
+
+`docker/sidecar/Dockerfile` contains only the exporter dependencies. The image
+runs a key-only SSH daemon, invokes the existing `remote_replica` exporter,
+allows only exporter/rsync/temporary-cleanup commands, and persists its host
+key separately from the read-only provider mounts.
 
 #### Task P3-2: Optional Compose profile
-- [ ] Add per-host key generation and known-host enrollment.
+- [X] Add per-host key generation and known-host enrollment.
+
+The `remote-sidecar` profile mounts `.codex`, `.codex-work`, and OpenCode at
+their source-host absolute paths with `create_host_path: false`. `remote_worker
+enroll` creates a unique owner-only Ed25519 client key, supports a key-only
+bootstrap, explicitly enrolls the sidecar host key, and rejects later key
+changes.
 
 #### Task P3-3: Docker verification
-- [ ] Verify both profile mounts are read-only.
+- [X] Verify both profile mounts are read-only.
+
+`tests/docker/sidecar-smoke.sh` runs the real SSH/rsync/import path with a
+second same-path Codex profile and checks the Docker mount metadata plus a
+write attempt against both profile data mounts.
 
 ### 15.8 Order and parallelism
 

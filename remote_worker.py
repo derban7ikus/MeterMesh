@@ -17,8 +17,15 @@ from codex_usage import rollout_metadata
 from dashboard_api import import_registered_source
 from remote_lifecycle import (
     ConnectionConfigStore,
+    DEFAULT_REMOTE_KEY_DIRECTORY,
+    DEFAULT_REMOTE_KNOWN_HOSTS_FILE,
+    DEFAULT_SIDECAR_PORT,
+    DEFAULT_SIDECAR_USER,
     RemoteLifecycle,
     RemoteStateStore,
+    enroll_authorized_key,
+    generate_remote_identity_key,
+    enroll_sidecar,
     remote_paths_for_manifest,
 )
 from unibase import DiscoveredSource, Unibase, stable_id, validate_host_key
@@ -143,6 +150,33 @@ def main() -> int:
     configure.add_argument("--remote-work-dir", default="/tmp")
     configure.add_argument("--export-command", nargs="+")
 
+    enroll = subparsers.add_parser(
+        "enroll",
+        help="generate a per-host SSH key and enroll a Docker sidecar host key",
+    )
+    enroll.add_argument("--host-key", required=True)
+    enroll.add_argument("--display-name")
+    enroll.add_argument("--address", required=True)
+    enroll.add_argument("--user", default=DEFAULT_SIDECAR_USER)
+    enroll.add_argument("--port", type=int, default=DEFAULT_SIDECAR_PORT)
+    enroll.add_argument("--identity-file")
+    enroll.add_argument("--known-hosts-file")
+    enroll.add_argument("--authorized-keys-file")
+    enroll.add_argument(
+        "--key-only",
+        action="store_true",
+        help="generate the client key without contacting the sidecar yet",
+    )
+    enroll.add_argument(
+        "--accept-new-host-key",
+        action="store_true",
+        help="explicitly trust the host key returned by ssh-keyscan",
+    )
+    enroll.add_argument("--remote-codex-root")
+    enroll.add_argument("--remote-state-db")
+    enroll.add_argument("--remote-opencode-db")
+    enroll.add_argument("--remote-work-dir", default="/tmp/metermesh")
+
     for command in ("refresh", "disconnect", "forget"):
         item = subparsers.add_parser(command)
         if command != "refresh":
@@ -170,6 +204,42 @@ def main() -> int:
         if args.export_command:
             config["export_command"] = args.export_command
         print(json.dumps(lifecycle.configure_host(host_key, config, args.display_name), sort_keys=True))
+    elif args.command == "enroll":
+        host_key = validate_host_key(args.host_key)
+        key_path = args.identity_file or (
+            database_path.parent / DEFAULT_REMOTE_KEY_DIRECTORY / host_key / "id_ed25519"
+        )
+        known_hosts_file = args.known_hosts_file or database_path.parent / DEFAULT_REMOTE_KNOWN_HOSTS_FILE
+        if args.key_only:
+            enrollment = generate_remote_identity_key(host_key, key_path)
+            if args.authorized_keys_file:
+                enrollment.update(enroll_authorized_key(enrollment["public_key"], args.authorized_keys_file))
+            print(json.dumps({"host": {**enrollment, "host_key": host_key}, "configured": False}, sort_keys=True))
+            return 0
+        enrollment = enroll_sidecar(
+            host_key=host_key,
+            address=args.address,
+            port=args.port,
+            user=args.user,
+            key_path=key_path,
+            known_hosts_file=known_hosts_file,
+            authorized_keys_file=args.authorized_keys_file,
+            accept_new_host_key=args.accept_new_host_key,
+        )
+        config = {
+            "address": args.address,
+            "user": args.user,
+            "port": args.port,
+            "identity_file": enrollment["identity_file"],
+            "known_hosts_file": enrollment["known_hosts_file"],
+            "remote_codex_root": args.remote_codex_root,
+            "remote_state_db": args.remote_state_db,
+            "remote_opencode_db": args.remote_opencode_db,
+            "remote_work_dir": args.remote_work_dir,
+            "sidecar": True,
+        }
+        state = lifecycle.configure_host(host_key, config, args.display_name)
+        print(json.dumps({"host": enrollment, "state": state}, sort_keys=True))
     elif args.command == "refresh":
         if args.all:
             print(json.dumps(lifecycle.refresh_all(), sort_keys=True))

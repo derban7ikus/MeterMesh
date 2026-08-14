@@ -6,6 +6,9 @@
   immutable manifest-verified generations, bounded per-host refresh/import,
   retained replicas on Disconnect, explicit Forget cleanup, and source-host
   OpenCode snapshots.
+- Added the optional PR 3 Docker source-host sidecar with key-only SSH,
+  manifest-only export, persistent host keys, same-path read-only Codex and
+  OpenCode mounts, and owner-side key/known-host enrollment.
 
 ## 2.2.3 - 2026-08-09
 
