@@ -250,6 +250,19 @@ tests/docker/smoke.sh
 
 It uses its own compose project name and tears itself down afterwards, so it will not disturb a running `docker compose up -d` instance. A few assertions cover Linux-only bind-mount ownership behaviour and report `SKIP` on macOS.
 
+#### Real-provider install and upgrade test
+
+For a machine that already has real Codex, Claude, and OpenCode data, the
+opt-in suite builds the previous `main` image, upgrades the same Docker volume,
+and repeats the install/upgrade flow natively with clean npm installs:
+
+```bash
+tests/e2e/run-real.sh
+```
+
+It uses temporary Unibase databases and read-only provider mounts; see
+[`tests/e2e/README.md`](tests/e2e/README.md) for prerequisites and options.
+
 ## Settings And Maintenance
 
 - **Apply** persists source, model, non-working weekday, and All-scope aggregation preferences with optimistic revision checking.
