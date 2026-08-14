@@ -59,6 +59,8 @@ def _rollout_inventory(codex_root: Path, state_db: Path | None) -> Iterable[dict
     configured_root = codex_root.expanduser()
     if configured_root.is_symlink():
         raise RuntimeError("Codex replica root must not be a symlink")
+    if not configured_root.is_dir():
+        raise RuntimeError("Codex replica root is unavailable")
     root = configured_root.resolve()
     state_rollouts: dict[Path, str] = {}
     state_profiles: dict[str, str] = {}

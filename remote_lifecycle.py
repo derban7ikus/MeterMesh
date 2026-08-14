@@ -356,6 +356,27 @@ def _atomic_write(path: Path, content: str, *, mode: int | None = None) -> None:
         temporary.unlink(missing_ok=True)
 
 
+@contextlib.contextmanager
+def _owner_file_lock(path: Path):
+    """Serialize JSON read-modify-write operations across worker processes."""
+    if fcntl is None:
+        yield
+        return
+    lock_path = path.with_name(f".{path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
 class ReplicaStore:
     """Owner-controlled immutable generation storage for all remote hosts."""
 
@@ -570,17 +591,17 @@ class ConnectionConfigStore:
 
     def get(self, host_key: str) -> dict | None:
         host_key = validate_host_key(host_key)
-        with self._lock:
+        with self._lock, _owner_file_lock(self.path):
             return self._read().get(host_key)
 
     def hosts(self) -> list[str]:
-        with self._lock:
+        with self._lock, _owner_file_lock(self.path):
             return sorted(self._read())
 
     def set(self, host_key: str, config: dict) -> dict:
         host_key = validate_host_key(host_key)
         normalized = validate_connection_config(config)
-        with self._lock:
+        with self._lock, _owner_file_lock(self.path):
             hosts = self._read()
             hosts[host_key] = normalized
             _atomic_write(self.path, json.dumps({"version": 1, "hosts": hosts}, sort_keys=True, indent=2) + "\n", mode=0o600)
@@ -588,7 +609,7 @@ class ConnectionConfigStore:
 
     def remove(self, host_key: str) -> None:
         host_key = validate_host_key(host_key)
-        with self._lock:
+        with self._lock, _owner_file_lock(self.path):
             hosts = self._read()
             if host_key in hosts:
                 del hosts[host_key]
@@ -635,13 +656,11 @@ class RemoteStateStore:
         return {str(key): dict(value) for key, value in hosts.items() if isinstance(value, dict)}
 
     def all(self) -> dict[str, dict]:
-        with self._lock:
+        with self._lock, _owner_file_lock(self.path):
             return self._read()
 
-    def get(self, host_key: str) -> dict:
-        host_key = validate_host_key(host_key)
-        with self._lock:
-            value = self._read().get(host_key, {})
+    @staticmethod
+    def _public(host_key: str, value: dict) -> dict:
         return {
             "host_key": host_key,
             "status": str(value.get("status") or "disconnected"),
@@ -653,9 +672,15 @@ class RemoteStateStore:
             "updated_at": value.get("updated_at"),
         }
 
+    def get(self, host_key: str) -> dict:
+        host_key = validate_host_key(host_key)
+        with self._lock, _owner_file_lock(self.path):
+            value = self._read().get(host_key, {})
+            return self._public(host_key, value)
+
     def update(self, host_key: str, **changes: object) -> dict:
         host_key = validate_host_key(host_key)
-        with self._lock:
+        with self._lock, _owner_file_lock(self.path):
             hosts = self._read()
             current = dict(hosts.get(host_key, {}))
             current.update(changes)
@@ -663,11 +688,11 @@ class RemoteStateStore:
             current["updated_at"] = utc_now()
             hosts[host_key] = current
             _atomic_write(self.path, json.dumps({"version": 1, "hosts": hosts}, sort_keys=True, indent=2) + "\n", mode=0o600)
-            return self.get(host_key)
+            return self._public(host_key, current)
 
     def remove(self, host_key: str) -> None:
         host_key = validate_host_key(host_key)
-        with self._lock:
+        with self._lock, _owner_file_lock(self.path):
             hosts = self._read()
             if host_key in hosts:
                 del hosts[host_key]
